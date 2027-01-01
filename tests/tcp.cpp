@@ -83,6 +83,27 @@ static void timeouts_and_close() {
   require(pending.get().code == Error::cancelled, "cancel backpressured write");
 }
 
+// Resume on the I/O loop after a read. This makes the close happen just
+// after submission, before the loop can dispatch any write completion.
+static Task<void> cancel_on_loop(TcpStream &sender) {
+  auto signal = co_await sender.read(3s);
+  require(signal && signal->view() == "x", "cancellation signal");
+  auto writing = sender.write(std::string(4 * 1024 * 1024, 'x'), 5s);
+  require(!writing.ready(), "large write must queue");
+  sender.close();
+  auto error = co_await std::move(writing);
+  require(error.code == Error::cancelled, "close after write submission");
+}
+
+static void cancel_immediate_writes() {
+  for (int i = 0; i < 8; ++i) {
+    auto pair = make_pair();
+    auto cancelling = cancel_on_loop(pair.client);
+    require(!pair.server.write("x").get(), "signal sender");
+    cancelling.get();
+  }
+}
+
 static void many_clients() {
   Context ctx;
   auto count = std::make_shared<std::atomic<unsigned>>(0);
@@ -221,6 +242,7 @@ int main() try {
   deadline_mix();
   blocked_write_timeout();
   timeouts_and_close();
+  cancel_immediate_writes();
   std::cout << "TCP loopback tests passed\n";
 } catch (const std::exception &error) {
   std::cerr << error.what() << '\n';

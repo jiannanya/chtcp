@@ -1,4 +1,4 @@
-name: Native TCP
+name: TCP backends
 on: [push, pull_request]
 permissions:
   contents: read
@@ -8,13 +8,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2022]
+        backend: [native]
+        include:
+          - os: windows-2022
+            backend: libuv
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native
+      - if: matrix.backend == 'native'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native
+      - if: matrix.backend == 'libuv'
+        run: >
+          cmake -S . -B build -DCHTCP_BACKEND=libuv
+          "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
       - name: Report loopback failures on the run summary

@@ -216,6 +216,7 @@ template <class Policy> struct Transport {
     static Task<Result<ReadChunk>> failed_read(ErrorInfo error);
     Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout, bool short_lived = false);
     void close_on_loop();
+    void close_handles();
     void finish_connect(Result<std::shared_ptr<Connection>> result);
     void finish_read(Result<ReadChunk> result);
 

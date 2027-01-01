@@ -1081,6 +1081,20 @@ template <class P> void Transport<P>::Connection::close_on_loop() {
   // the owner of their buffers, after I/O has finished using them.
   if (pending_write_ && !pending_write_->result) pending_write_->result = {WriteStatus::cancelled};
   if (pending_connect_) finish_connect(ErrorInfo{Error::cancelled, "Connection closed"});
+  close_handles();
+}
+
+template <class P> void Transport<P>::Connection::close_handles() {
+#if defined(_WIN32) && !defined(CHTCP_NATIVE)
+  if (pending_write_ && io::defer_write_close(&tcp_)) {
+    // The write callback still owns the payload. It will leave the retry
+    // timer armed while closing, even if completion wins the race.
+    const auto retry = [](io::Timer *timer) {
+      static_cast<Connection *>(timer->data)->close_handles();
+    };
+    if (io::timer_start(&write_timer_, retry, 1, 0) == 0) return;
+  }
+#endif
   closing_handles_ = 0;
   const auto close_handle = [this](io::Handle *handle) {
     if (!io::is_closing(handle)) {

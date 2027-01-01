@@ -36,6 +36,18 @@ inline constexpr auto async_send = &uv_async_send;
 inline void cancel(Lookup *request) { uv_cancel(reinterpret_cast<Request *>(request)); }
 template <class T> inline Handle *handle(T *value) { return reinterpret_cast<Handle *>(value); }
 inline Stream *stream(Socket *value) { return reinterpret_cast<Stream *>(value); }
+#ifdef _WIN32
+// A very recent overlapped send can still be entering the provider's
+// queue. Give cancellation another turn if no request is visible yet.
+inline bool defer_write_close(Socket *socket) {
+  Descriptor fd;
+  if (!uv_stream_get_write_queue_size(stream(socket)) || uv_fileno(handle(socket), &fd))
+    return false;
+  if (CancelIoEx(fd, nullptr) || GetLastError() != ERROR_NOT_FOUND) return false;
+  uv_update_time(socket->loop);
+  return true;
+}
+#endif
 inline constexpr auto close = &uv_close;
 inline constexpr auto descriptor = &uv_fileno;
 inline constexpr auto free_addresses = &uv_freeaddrinfo;
