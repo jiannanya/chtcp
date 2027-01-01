@@ -1,0 +1,164 @@
+#include <chtcp/chtcp.hpp>
+#ifdef CHTCP_HAS_TLS
+#include <openssl/ssl.h>
+#include <openssl/rsa.h>
+#endif
+#include <future>
+#include <iostream>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace chtcp;
+
+static void require(bool condition, const char *message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+struct Pair {
+  TcpStream client, server;
+};
+
+static Pair make_pair(bool resolve = false) {
+  Context ctx;
+  auto accepted = std::make_shared<std::promise<TcpStream>>();
+  auto listener = ctx.listen("127.0.0.1", 0,
+                             [accepted](TcpStream peer) { accepted->set_value(std::move(peer)); });
+  require(listener && listener->port(), "listen on ephemeral port");
+  auto client = ctx.connect(resolve ? "localhost" : "127.0.0.1", listener->port(), 3s).get();
+  require(client && client->open(), "connect");
+  auto peer = accepted->get_future().get();
+  // The stream pair now outlives both the listener and the Context.
+  return {std::move(*client), std::move(peer)};
+}
+
+static Task<std::string> receive(TcpStream &stream, std::size_t size) {
+  std::string data;
+  while (data.size() < size) {
+    auto chunk = co_await stream.read(3s);
+    require(chunk && !chunk->eof && !chunk->empty(), "unexpected read failure");
+    if (data.empty()) co_await chtcp::sleep_for(1ms);
+    data.append(chunk->view());
+  }
+  co_return data;
+}
+
+static void exchange() {
+  auto pair = make_pair(true);
+  require(!pair.client.set_no_delay(true).get(), "TCP_NODELAY");
+  std::string data(4 * 1024 * 1024, '\0');
+  for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 17);
+  auto write = pair.client.write(data, 5s);
+  auto reverse = pair.server.write("reply");
+  auto reply = receive(pair.client, 5);
+  auto received = receive(pair.server, data.size());
+  require(!write.get() && !reverse.get(), "duplex writes");
+  require(received.get() == data && reply.get() == "reply", "preserve all bytes");
+  auto reading = pair.client.read();
+  pair.server.close();
+  auto eof = reading.get();
+  require(eof && eof->eof, "orderly EOF");
+}
+
+static void timeouts_and_close() {
+  auto pair = make_pair();
+  auto slow = pair.client.read(50ms);
+  auto conflict = pair.client.read().get();
+  require(!conflict && conflict.error().code == Error::read, "reject overlapping reads");
+  auto timeout = slow.get();
+  require(!timeout && timeout.error().code == Error::timeout, "read timeout");
+
+  for (int i = 0; i < 32; ++i) {
+    auto p = make_pair();
+    auto reading = p.server.read(2s);
+    p.server.close();
+    p.server.close();
+    auto cancelled = reading.get();
+    require(!cancelled && cancelled.error().code == Error::cancelled, "read cancelled");
+    require(!p.server.open() && p.server.write("late").get().code == Error::cancelled,
+            "write after close");
+  }
+  auto p = make_pair();
+  auto pending = p.client.write(std::string(16 * 1024 * 1024, 'x'), 5s);
+  p.client.close();
+  require(pending.get().code == Error::cancelled, "cancel backpressured write");
+}
+
+static void many_clients() {
+  Context ctx;
+  auto count = std::make_shared<std::atomic<unsigned>>(0);
+  auto listener = ctx.listen("127.0.0.1", 0, [count, ctx](TcpStream stream) {
+    if (ctx.on_loop_thread() && stream.open()) ++*count;
+  });
+  require(listener.has_value(), "listen");
+  auto duplicate = ctx.listen("127.0.0.1", listener->port(), [](TcpStream) {});
+  require(!duplicate, "reject duplicate listener");
+  std::vector<Task<Result<TcpStream>>> attempts;
+  for (unsigned i = 0; i < 64; ++i)
+    attempts.emplace_back(ctx.connect("127.0.0.1", listener->port()));
+  for (auto &task : attempts) {
+    auto client = task.get();
+    require(client.has_value(), "concurrent connect");
+    auto result = client->read(3s).get();
+    require(result && result->eof, "automatic peer shutdown");
+  }
+  require(*count == 64, "listener callback count");
+  listener->close();
+  auto failed = ctx.connect("127.0.0.1", listener->port(), 3s).get();
+  require(!failed && failed.error().code == Error::connect, "closed listener");
+  require(!ctx.connect("", 1234).get(), "reject invalid endpoint");
+  require(!ctx.listen("invalid", 0, [](TcpStream) {}), "reject invalid address");
+}
+
+#ifdef CHTCP_HAS_TLS
+static void tls_exchange() {
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> client(SSL_CTX_new(TLS_client_method()),
+                                                           SSL_CTX_free);
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> server(SSL_CTX_new(TLS_server_method()),
+                                                           SSL_CTX_free);
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_RSA_gen(2048), EVP_PKEY_free);
+  std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+  require(client && server && key && cert, "create test identity");
+  auto *name = X509_get_subject_name(cert.get());
+  require(X509_set_version(cert.get(), 2) &&
+              ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) &&
+              X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60) &&
+              X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) &&
+              X509_set_pubkey(cert.get(), key.get()) &&
+              X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                         reinterpret_cast<const unsigned char *>("localhost"), -1,
+                                         -1, 0) &&
+              X509_set_issuer_name(cert.get(), name) &&
+              X509_sign(cert.get(), key.get(), EVP_sha256()) > 0,
+          "self-signed test identity");
+  require(SSL_CTX_use_certificate(server.get(), cert.get()) &&
+              SSL_CTX_use_PrivateKey(server.get(), key.get()) &&
+              X509_STORE_add_cert(SSL_CTX_get_cert_store(client.get()), cert.get()),
+          "set up TLS");
+  SSL_CTX_set_verify(client.get(), SSL_VERIFY_PEER, nullptr);
+  auto pair = make_pair();
+  auto accepting = pair.server.start_tls_server(*server, 3s);
+  auto connected = pair.client.start_tls_client(*client, "localhost", 3s).get();
+  require(!connected && !accepting.get(), "verified TLS handshake");
+  std::string body(130000, 'a');
+  auto reader = receive(pair.server, body.size());
+  require(!pair.client.write(body).get() && reader.get() == body, "TLS data");
+  auto wrong = make_pair();
+  auto rejected = wrong.server.start_tls_server(*server, 3s);
+  auto failure = wrong.client.start_tls_client(*client, "wrong.example", 3s).get();
+  require(failure.code == Error::tls_verification && !wrong.client.open(), "peer mismatch");
+  (void)rejected.get();
+}
+#endif
+
+int main() try {
+#ifdef CHTCP_HAS_TLS
+  tls_exchange();
+#endif
+  exchange();
+  many_clients();
+  timeouts_and_close();
+  std::cout << "TCP loopback tests passed\n";
+} catch (const std::exception &error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

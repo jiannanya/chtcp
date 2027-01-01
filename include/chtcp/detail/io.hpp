@@ -1,0 +1,68 @@
+#pragma once
+
+// Only this backend binding depends on the event library. All names below
+// are private to the implementation and resolved at compile time.
+#include <uv.h>
+
+namespace chtcp::detail::io {
+
+using Async = uv_async_t;
+using Buffer = uv_buf_t;
+using Connect = uv_connect_t;
+using Lookup = uv_getaddrinfo_t;
+using Handle = uv_handle_t;
+using Loop = uv_loop_t;
+using Descriptor = uv_os_fd_t;
+using Request = uv_req_t;
+using Stream = uv_stream_t;
+using Socket = uv_tcp_t;
+using Timer = uv_timer_t;
+using Work = uv_work_t;
+using Write = uv_write_t;
+
+inline constexpr auto run_default = UV_RUN_DEFAULT;
+inline constexpr auto eof = UV_EOF;
+inline constexpr auto timed_out = UV_ETIMEDOUT;
+inline constexpr auto again = UV_EAGAIN;
+inline constexpr auto not_supported = UV_ENOSYS;
+
+inline constexpr auto accept = &uv_accept;
+inline constexpr auto async_init = &uv_async_init;
+inline constexpr auto async_send = &uv_async_send;
+inline constexpr auto cancel = &uv_cancel;
+inline constexpr auto close = &uv_close;
+inline constexpr auto descriptor = &uv_fileno;
+inline constexpr auto free_addresses = &uv_freeaddrinfo;
+inline constexpr auto ip4_addr = &uv_ip4_addr;
+inline constexpr auto ip4_name = &uv_ip4_name;
+inline constexpr auto ip6_addr = &uv_ip6_addr;
+inline constexpr auto ip6_name = &uv_ip6_name;
+inline constexpr auto is_closing = &uv_is_closing;
+inline constexpr auto listen = &uv_listen;
+inline constexpr auto loop_close = &uv_loop_close;
+inline constexpr auto loop_init = &uv_loop_init;
+inline constexpr auto message = &uv_strerror;
+inline constexpr auto now = &uv_now;
+inline constexpr auto parse_ip = &uv_inet_pton;
+inline constexpr auto queue_work = &uv_queue_work;
+inline constexpr auto read_start = &uv_read_start;
+inline constexpr auto read_stop = &uv_read_stop;
+inline constexpr auto recv_buffer_size = &uv_recv_buffer_size;
+inline constexpr auto resolve = &uv_getaddrinfo;
+inline constexpr auto run = &uv_run;
+inline constexpr auto send_buffer_size = &uv_send_buffer_size;
+inline constexpr auto system_error = &uv_translate_sys_error;
+inline constexpr auto tcp_bind = &uv_tcp_bind;
+inline constexpr auto tcp_connect = &uv_tcp_connect;
+inline constexpr auto tcp_getpeername = &uv_tcp_getpeername;
+inline constexpr auto tcp_getsockname = &uv_tcp_getsockname;
+inline constexpr auto tcp_init = &uv_tcp_init;
+inline constexpr auto tcp_init_ex = &uv_tcp_init_ex;
+inline constexpr auto tcp_nodelay = &uv_tcp_nodelay;
+inline constexpr auto timer_init = &uv_timer_init;
+inline constexpr auto timer_start = &uv_timer_start;
+inline constexpr auto timer_stop = &uv_timer_stop;
+inline constexpr auto try_write = &uv_try_write;
+inline constexpr auto write = &uv_write;
+
+} // namespace chtcp::detail::io
