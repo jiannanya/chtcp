@@ -354,6 +354,9 @@ void ip6_name(const sockaddr_in6 *addr, char *text, std::size_t len) {
 int tcp_init(Loop *loop, Socket *socket) {
   socket->loop = loop;
   socket->kind = Kind::socket;
+#ifdef _WIN32
+  socket->read_slot = 0;
+#endif
   ++loop->handles;
   return 0;
 }

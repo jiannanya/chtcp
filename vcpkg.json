@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "chtcp",
-  "version-semver": "0.3.7",
+  "version-semver": "0.3.8",
   "builtin-baseline": "a2b75031b909a2d6b051725c3909230c72d4bd4a",
   "description": "C++20 asynchronous TCP transport with optional TLS",
   "features": {

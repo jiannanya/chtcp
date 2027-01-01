@@ -1,5 +1,6 @@
 #include "poller.hpp"
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cstring>
 #include <utility>
@@ -55,10 +56,14 @@ int attach(Loop *loop, Socket *socket, SOCKET fd) {
   else if (!CreateIoCompletionPort(reinterpret_cast<HANDLE>(fd), loop->port,
                                    reinterpret_cast<ULONG_PTR>(socket), 0))
     error = -static_cast<int>(GetLastError());
-  if (error)
+  if (error) {
     closesocket(fd);
-  else
+  } else {
+    // We only wait on the completion port. Keep completion packets enabled
+    // even for synchronous success. An unsupported hint is harmless.
+    SetFileCompletionNotificationModes(reinterpret_cast<HANDLE>(fd), FILE_SKIP_SET_EVENT_ON_HANDLE);
     socket->fd = fd;
+  }
   return error;
 }
 
@@ -126,28 +131,75 @@ void complete_connect(Socket *socket, int status) {
   op->callback(op, status);
 }
 
-// A zero-byte receive signals readiness without reserving a payload buffer
-// on every idle connection. Read into the shared pool only on completion.
+// Let IOCP deliver short messages directly, avoiding a second recv. Bound
+// all outstanding payload buffers to 64 KiB across the entire process.
+// A stream keeps its slot across short messages, returns it on a full read
+// and uses zero-byte readiness notifications for bulk I/O or a full pool.
+constexpr unsigned small_size = 512;
+constexpr unsigned groups = 2;
+alignas(4096) char small_reads[groups * 64][small_size];
+constinit std::atomic<std::uint64_t> occupied[groups]{};
+
+std::uint8_t claim_slot() {
+  for (unsigned i = 0; i < groups; ++i) {
+    auto bits = occupied[i].load(std::memory_order_relaxed);
+    while (bits != UINT64_MAX) {
+      const unsigned index = std::countr_one(bits);
+      const auto mask = std::uint64_t{1} << index;
+      if (occupied[i].compare_exchange_weak(bits, bits | mask, std::memory_order_acquire,
+                                           std::memory_order_relaxed))
+        return static_cast<std::uint8_t>(64 * i + index + 1);
+    }
+  }
+  return 0;
+}
+
+void return_slot(Socket *socket) {
+  if (!socket->read_slot) return;
+  const unsigned index = std::exchange(socket->read_slot, 0) - 1;
+  occupied[index / 64].fetch_and(~(std::uint64_t{1} << (index % 64)), std::memory_order_release);
+}
+
 int post_read(Socket *socket) {
   socket->input = {};
   WSABUF buffer{};
+  if (socket->read_slot) buffer = {small_size, small_reads[socket->read_slot - 1]};
   DWORD flags = 0;
   int status = WSARecv(socket->fd, &buffer, 1, nullptr, &flags, &socket->input, nullptr);
   const int error = submitted(socket, status == 0);
+  if (error == -WSAENOBUFS && socket->read_slot) {
+    // No completion is pending. Retry without pinning a payload buffer.
+    return_slot(socket);
+    return post_read(socket);
+  }
   socket->reading = !error;
   return error;
 }
 
-void complete_read(Socket *socket, int status) {
+void complete_read(Socket *socket, int status, DWORD bytes) {
   // A callback can synchronously arm the next read. Keep reading set until
   // this burst ends, so it cannot post a second operation on the same input.
   for (unsigned i = 0; i < 32 && socket->receive && !socket->closing; ++i) {
     Buffer buffer{};
     int count = status;
-    if (!status) {
+    if (!status && i == 0 && socket->read_slot) {
+      count = eof;
+      if (bytes) {
+        // The caller may keep the delivered chunk beyond the next receive.
+        socket->allocate(socket, bytes, &buffer);
+        count = -WSAENOBUFS;
+        if (buffer.base && bytes <= buffer.len) {
+          std::memcpy(buffer.base, small_reads[socket->read_slot - 1], bytes);
+          count = static_cast<int>(bytes);
+        }
+        if (bytes == small_size) return_slot(socket);
+      }
+    } else if (!status) {
       socket->allocate(socket, 0, &buffer);
       if (buffer.base) {
         count = recv(socket->fd, buffer.base, static_cast<int>(buffer.len), 0);
+        if (i == 0 && count > 0 && count < static_cast<int>(small_size))
+          socket->read_slot = claim_slot();
         if (count == 0)
           count = eof;
         else if (count == SOCKET_ERROR) {
@@ -161,7 +213,7 @@ void complete_read(Socket *socket, int status) {
     // A large transfer can arrive in partial blocks. If the consumer
     // immediately rearmed, drain the next one without another IOCP trip.
     // Short messages and would-block still return to the readiness wait.
-    if (count < static_cast<int>(read_block_size / 2)) break;
+    if (count < static_cast<int>(read_block_size / 2) && !(i == 0 && bytes == small_size)) break;
   }
   socket->reading = false;
   if (socket->receive && !socket->closing) {
@@ -236,7 +288,7 @@ void poll(Loop *loop, int timeout) {
     else if (socket->connect)
       complete_connect(socket, error);
     else
-      complete_read(socket, error);
+      complete_read(socket, error, entry.dwNumberOfBytesTransferred);
     // The callback may both close the socket and destroy the request. Keep
     // the socket alive through this callback and any queued cancellations.
     if (--socket->outstanding == 0 && socket->closing) queue_close(socket);
@@ -365,5 +417,5 @@ void shutdown_socket(Socket *socket) {
 }
 
 // IOCP delivers all outstanding cancellations before the close is queued.
-void finish_socket(Socket *) {}
+void finish_socket(Socket *socket) { return_slot(socket); }
 } // namespace chtcp::detail::io

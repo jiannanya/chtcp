@@ -96,9 +96,12 @@ static void retained_chunks() {
     require(chunk && chunk->size() == 1, "read retained byte");
     chunks.push_back(std::move(*chunk));
   }
-  const std::string body(128 * 1024 + 7, 'z');
-  auto receiving = receive(pair.server, body.size());
-  require(!pair.client.write(body).get() && receiving.get() == body, "read after retained bytes");
+  for (auto size : {511, 512, 1, 513, 1, 128 * 1024 + 7, 1}) {
+    std::string body(size, '\0');
+    for (int i = 0; i < size; ++i) body[i] = static_cast<char>(i * 17 + size);
+    auto receiving = receive(pair.server, body.size());
+    require(!pair.client.write(body).get() && receiving.get() == body, "read after retained bytes");
+  }
   pair.client.close();
   auto ended = pair.server.read(3s).get();
   require(ended && ended->eof, "EOF while holding chunks");
@@ -117,6 +120,11 @@ static void timeouts_and_close() {
 
   for (int i = 0; i < 32; ++i) {
     auto p = make_pair();
+    if (i % 2) {
+      require(!p.client.write("x").get(), "prime short read");
+      auto first = p.server.read(2s).get();
+      require(first && first->view() == "x", "arm the next read after a short message");
+    }
     auto reading = p.server.read(2s);
     p.server.close();
     p.server.close();

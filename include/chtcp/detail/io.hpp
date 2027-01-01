@@ -119,6 +119,7 @@ struct Socket : Handle {
   // These three roles never need concurrent input operations.
   OVERLAPPED input{};
   bool reading{};
+  std::uint8_t read_slot{}; // one-based, zero selects a readiness notification
   unsigned outstanding{};
 #else
   Socket *next_ready{};
