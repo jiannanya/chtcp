@@ -528,9 +528,14 @@ template <class P> void Transport<P>::Connection::schedule_idle_cleanup() {
     connection->cleanup_scheduled_ = false;
     connection->trim();
 #ifdef CHTCP_HAS_TLS
-    // OpenSSL retains buffers with pending data and recreates freed
-    // buffers on the next read or write.
-    if (connection->ssl_) release_idle_tls(connection->ssl_);
+    if (connection->ssl_) {
+      release_idle_tls(connection->ssl_);
+      // A group of pooled sockets can wake together after going idle.
+      // Only an expired timer renews the one-time trims for this exchange.
+      const bool shared = !connection->sole_socket();
+      connection->trim_first_read_ = shared;
+      connection->trim_first_idle_ = shared;
+    }
 #endif
   }, 250);
   cleanup_scheduled_ = true;
