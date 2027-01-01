@@ -183,8 +183,7 @@ void complete_read(Socket *socket, int status) {
   }
 }
 
-unsigned gather(WSABUF *output, const Buffer *buffers, unsigned count) {
-  std::size_t left = INT_MAX;
+unsigned gather(WSABUF *output, const Buffer *buffers, unsigned count, std::size_t left = INT_MAX) {
   unsigned n = 0;
   for (; n < count && left; ++n) {
     const auto bytes = std::min(left, buffers[n].len);
@@ -196,7 +195,10 @@ unsigned gather(WSABUF *output, const Buffer *buffers, unsigned count) {
 
 int post_write(Socket *socket, Write *op) {
   WSABUF slices[3];
-  const auto count = gather(slices, op->buffers.data(), op->count);
+  // Bound the memory Winsock can pin per request and revisit the write
+  // deadline between submissions. consume() preserves partial slices.
+  constexpr std::size_t window = 256 * 1024;
+  const auto count = gather(slices, op->buffers.data(), op->count, window);
   op->output = {};
   int status = WSASend(socket->fd, slices, count, nullptr, 0, &op->output, nullptr);
   return submitted(socket, status == 0);

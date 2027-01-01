@@ -204,7 +204,10 @@ static void close_during_accept() {
 static void blocked_write_timeout() {
   auto pair = make_pair();
   auto error = pair.client.write(std::string(16 * 1024 * 1024, 'p'), 60ms).get();
-  require(error.code == Error::timeout, "write deadline");
+  require(static_cast<bool>(error), "blocked write unexpectedly completed");
+  if (error.code != Error::timeout)
+    throw std::runtime_error("write deadline: " + error.message + " (" +
+                             std::to_string(error.system_code) + ")");
   require(!pair.client.open(), "timed-out writer must close");
 }
 
