@@ -68,33 +68,53 @@ int watch(Socket *socket, unsigned mask) {
   } while (status < 0 && errno == EINTR);
   if (status < 0 && !(flags == EV_DELETE && errno == ENOENT)) return -errno;
 #endif
-  socket->watching = mask;
+  socket->watching = static_cast<unsigned char>(mask);
   return 0;
 }
 
-void readable(Socket *socket) {
-  if (socket->listen) {
-    for (unsigned i = 0; i < 32 && !socket->closing; ++i) {
+void restore_accept(Deadline *alarm) {
+  auto *server = static_cast<Server *>(alarm->data);
+  if (!server->closing && watch(server, input))
+    arm(server->loop, alarm, restore_accept, 50);
+}
+
+void accept_ready(Server *server) {
+  for (unsigned i = 0; i < 32 && !server->closing; ++i) {
+    auto *address = reinterpret_cast<sockaddr *>(&server->address);
+    socklen_t length = sizeof(server->address);
 #ifdef __linux__
-      const int peer = accept4(socket->fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    const int peer = accept4(server->fd, address, &length, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
-      const int peer = ::accept(socket->fd, nullptr, nullptr);
+    const int peer = ::accept(server->fd, address, &length);
 #endif
-      if (peer < 0) {
-        if (errno == EINTR || errno == ECONNABORTED) continue;
-        if (errno != EAGAIN) socket->listen(socket, -errno);
-        break;
-      }
-#ifndef __linux__
-      if (configure(peer)) {
-        ::close(peer);
-        continue;
-      }
-#endif
-      socket->accepted = peer;
-      socket->listen(socket, 0);
-      if (socket->accepted != invalid) ::close(std::exchange(socket->accepted, invalid));
+    if (peer < 0) {
+      const int error = errno;
+      if (error == EINTR || error == ECONNABORTED) continue;
+      if (error == EAGAIN || error == EWOULDBLOCK) break;
+      // A pending connection keeps a level-triggered poller ready even
+      // when the process cannot open another descriptor. Back off instead
+      // of spinning and starving the sockets that could free resources.
+      if ((error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM) &&
+          !watch(server, 0))
+        arm(server->loop, &server->retry, restore_accept, 50);
+      server->listen(server, -error);
+      break;
     }
+#ifndef __linux__
+    if (configure(peer)) {
+      ::close(peer);
+      continue;
+    }
+#endif
+    server->accepted = peer;
+    server->listen(server, 0);
+    if (server->accepted != invalid) ::close(std::exchange(server->accepted, invalid));
+  }
+}
+
+void readable(Socket *socket) {
+  if (socket->kind == Kind::listener) {
+    accept_ready(static_cast<Server *>(socket));
     return;
   }
   if (!socket->receive) {
@@ -156,7 +176,7 @@ void complete_writes(Loop *loop) {
     socket->queued = false;
     if (!socket->closing) {
       auto *op = std::exchange(socket->write, nullptr);
-      op->callback(op, socket->result);
+      op->callback(op, 0);
     }
     socket = next;
   }
@@ -276,15 +296,17 @@ int tcp_bind(Socket *socket, const sockaddr *address, unsigned) {
   return 0;
 }
 
-int listen(Stream *server, int backlog, void (*callback)(Stream *, int)) {
+int listen(Server *server, int backlog, void (*callback)(Server *, int)) {
   if (::listen(server->fd, backlog)) return -errno;
+  server->kind = Kind::listener;
   server->listen = callback;
   return watch(server, input);
 }
 
-int accept(Stream *server, Stream *socket) {
+int accept(Server *server, Stream *socket, sockaddr_storage &peer) {
   if (server->accepted == invalid) return again;
   socket->fd = std::exchange(server->accepted, invalid);
+  peer = server->address;
   return 0;
 }
 
@@ -362,7 +384,6 @@ int write(Write *op, Stream *socket, const Buffer *buffers, unsigned count,
     auto *loop = socket->loop;
     socket->next_ready = nullptr;
     socket->queued = true;
-    socket->result = result;
     if (loop->last_ready)
       loop->last_ready->next_ready = socket;
     else
@@ -375,7 +396,12 @@ int write(Write *op, Stream *socket, const Buffer *buffers, unsigned count,
 
 void shutdown_socket(Socket *socket) {
   if (socket->fd != invalid) ::close(std::exchange(socket->fd, invalid));
-  if (socket->accepted != invalid) ::close(std::exchange(socket->accepted, invalid));
+  if (socket->kind == Kind::listener) {
+    auto *server = static_cast<Server *>(socket);
+    disarm(server->loop, &server->retry);
+    if (server->accepted != invalid) ::close(std::exchange(server->accepted, invalid));
+    return;
+  }
   if (socket->queued) {
     // A callback may close another peer in this or the next ready batch.
     auto *loop = socket->loop;

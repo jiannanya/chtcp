@@ -27,6 +27,7 @@ struct SocketPolicy {
   };
 };
 using Socket = Transport<SocketPolicy>::Connection;
+using SocketWrite = Transport<SocketPolicy>::WriteAwaiter;
 
 struct ListenerState {
   std::shared_ptr<Transport<SocketPolicy>::Listener> listener;
@@ -147,8 +148,16 @@ Task<Result<ReadChunk>> TcpStream::read(Timeout timeout) {
   if (!socket->open()) co_return detail::closed();
 #ifdef CHTCP_HAS_TLS
   if (socket->handshaking) co_return ErrorInfo{Error::read, "TLS handshake in progress"};
+  if (socket->secure()) {
+    if (socket->pending_read_)
+      co_return ErrorInfo{Error::read, "Concurrent reads are not supported"};
+    co_return co_await socket->start_read(timeout, false);
+  }
 #endif
-  co_return co_await socket->read(timeout);
+  // The public task already owns a frame. Suspend it directly on the
+  // transport instead of allocating another task for a plain socket read.
+  detail::Socket::PendingRead pending{std::move(socket), timeout, {}};
+  co_return co_await pending;
 }
 
 Task<ErrorInfo> TcpStream::write(std::string bytes, Timeout timeout) {
@@ -158,8 +167,15 @@ Task<ErrorInfo> TcpStream::write(std::string bytes, Timeout timeout) {
   if (!socket->open()) co_return detail::closed();
 #ifdef CHTCP_HAS_TLS
   if (socket->handshaking) co_return ErrorInfo{Error::write, "TLS handshake in progress"};
+  if (socket->secure()) {
+    if (socket->pending_write_)
+      co_return ErrorInfo{Error::write, "Concurrent writes are not supported"};
+    co_return co_await socket->start_write(bytes, timeout);
+  }
 #endif
-  co_return co_await socket->write_buffered(bytes, timeout);
+  if (bytes.empty()) co_return ErrorInfo{};
+  // bytes belongs to this coroutine until the completion (or cancellation).
+  co_return co_await detail::SocketWrite{socket.get(), bytes, timeout};
 }
 
 #ifdef CHTCP_HAS_TLS

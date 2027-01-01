@@ -54,7 +54,7 @@ struct Buffer {
   std::size_t len;
 };
 
-enum class Kind : unsigned char { socket, timer, async };
+enum class Kind : unsigned char { socket, listener, timer, async };
 
 struct Handle {
   void *data{};
@@ -102,24 +102,39 @@ struct Write {
 
 struct Socket : Handle {
   NativeSocket fd{invalid};
-  NativeSocket accepted{invalid};
+#ifndef _WIN32
+  unsigned char watching{};
+  bool queued{};
+#endif
   Connect *connect{};
   Write *write{};
   void (*allocate)(Handle *, std::size_t, Buffer *){};
   void (*receive)(Stream *, std::ptrdiff_t, const Buffer *){};
-  void (*listen)(Stream *, int){};
 #ifdef _WIN32
   // A socket is a listener, a connecting client or a connected stream.
   // These three roles never need concurrent input operations.
   OVERLAPPED input{};
-  struct AcceptState *accepting{};
   bool reading{};
   unsigned outstanding{};
 #else
-  unsigned watching{};
   Socket *next_ready{};
-  int result{};
-  bool queued{};
+#endif
+};
+
+// Only a listening socket reserves space for an incoming peer. Accept
+// completion hands the descriptor and address to the callback together.
+struct Server : Socket {
+  NativeSocket accepted{invalid};
+  void (*listen)(Server *, int){};
+  Deadline retry{this};
+#ifdef _WIN32
+  static constexpr DWORD space = sizeof(sockaddr_storage) + 16;
+  alignas(sockaddr_storage) char addresses[2 * space]{};
+  LPFN_ACCEPTEX accept_ex{};
+  LPFN_GETACCEPTEXSOCKADDRS get_addresses{};
+  int family{};
+#else
+  sockaddr_storage address{};
 #endif
 };
 
@@ -197,10 +212,9 @@ int tcp_init(Loop *, Socket *);
 int tcp_init_ex(Loop *, Socket *, int family);
 int tcp_connect(Connect *, Socket *, const sockaddr *, void (*)(Connect *, int));
 int tcp_bind(Socket *, const sockaddr *, unsigned);
-int listen(Stream *, int, void (*)(Stream *, int));
-int accept(Stream *, Stream *);
+int listen(Server *, int, void (*)(Server *, int));
+int accept(Server *, Stream *, sockaddr_storage &peer);
 int tcp_getsockname(Socket *, sockaddr *, int *);
-int tcp_getpeername(Socket *, sockaddr *, int *);
 int tcp_nodelay(Socket *, int);
 int descriptor(const Handle *, Descriptor *);
 int send_buffer_size(Handle *, int *);

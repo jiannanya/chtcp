@@ -389,10 +389,4 @@ int tcp_getsockname(Socket *socket, sockaddr *address, int *len) {
   *len = static_cast<int>(n);
   return status ? socket_error() : 0;
 }
-int tcp_getpeername(Socket *socket, sockaddr *address, int *len) {
-  auto n = static_cast<socklen_t>(*len);
-  const int status = getpeername(socket->fd, address, &n);
-  *len = static_cast<int>(n);
-  return status ? socket_error() : 0;
-}
 } // namespace chtcp::detail::io

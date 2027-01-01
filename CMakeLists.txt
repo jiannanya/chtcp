@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CHTCP_ENABLE_TLS)
   list(APPEND VCPKG_MANIFEST_FEATURES tls)
 endif()
-project(chtcp VERSION 0.3.0 LANGUAGES CXX)
+project(chtcp VERSION 0.3.1 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -28,7 +28,7 @@ target_include_directories(chtcp PUBLIC
 target_link_libraries(chtcp PUBLIC Threads::Threads)
 # Protocol adapters embed the transport state in their own allocations.
 # Advertise its layout version for both subprojects and installed consumers.
-set_target_properties(chtcp PROPERTIES CHTCP_TRANSPORT_ABI 3 EXPORT_PROPERTIES CHTCP_TRANSPORT_ABI)
+set_target_properties(chtcp PROPERTIES CHTCP_TRANSPORT_ABI 4 EXPORT_PROPERTIES CHTCP_TRANSPORT_ABI)
 target_compile_definitions(chtcp PUBLIC CHTCP_NATIVE=1)
 if(CHTCP_ENABLE_TLS)
   find_package(OpenSSL 3 REQUIRED)

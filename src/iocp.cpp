@@ -1,18 +1,10 @@
 #include "poller.hpp"
 #include <algorithm>
 #include <climits>
-#include <new>
+#include <cstring>
 #include <utility>
 
 namespace chtcp::detail::io {
-
-struct AcceptState {
-  static constexpr DWORD space = sizeof(sockaddr_storage) + 16;
-  char addresses[2 * space];
-  LPFN_ACCEPTEX accept_ex{};
-  Timer retry;
-  int family{};
-};
 
 int socket_error() { return -WSAGetLastError(); }
 
@@ -93,14 +85,13 @@ int submitted(Socket *socket, bool success) {
   return 0;
 }
 
-int post_accept(Socket *server) {
-  auto *state = server->accepting;
-  server->accepted = create(state->family);
+int post_accept(Server *server) {
+  server->accepted = create(server->family);
   if (server->accepted == invalid) return socket_error();
   server->input = {};
   DWORD bytes{};
-  const auto result = state->accept_ex(server->fd, server->accepted, state->addresses, 0,
-                                       state->space, state->space, &bytes, &server->input);
+  const auto result = server->accept_ex(server->fd, server->accepted, server->addresses, 0,
+                                       server->space, server->space, &bytes, &server->input);
   const int error = submitted(server, result != FALSE);
   if (error) release(server->accepted);
   return error;
@@ -108,22 +99,17 @@ int post_accept(Socket *server) {
 
 // Recover from a transient resource failure while replenishing AcceptEx.
 // No further notification will arrive until another request is posted.
-void rearm_accept(Socket *server) {
+void rearm_accept(Server *server) {
   if (server->closing) return;
   const int error = post_accept(server);
   if (!error) return;
   server->listen(server, error);
   if (server->closing) return;
-  auto &retry = server->accepting->retry;
-  if (!retry.loop) {
-    timer_init(server->loop, &retry);
-    retry.data = server;
-  }
-  timer_start(
-      &retry, [](Timer *timer) { rearm_accept(static_cast<Socket *>(timer->data)); }, 50, 0);
+  arm(server->loop, &server->retry,
+      [](Deadline *alarm) { rearm_accept(static_cast<Server *>(alarm->data)); }, 50);
 }
 
-void complete_accept(Socket *server, int status) {
+void complete_accept(Server *server, int status) {
   if (server->closing) return;
   if (!status && setsockopt(server->accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
                             reinterpret_cast<const char *>(&server->fd), sizeof(server->fd)))
@@ -242,8 +228,8 @@ void poll(Loop *loop, int timeout) {
     const int error = completion_error(socket, entry);
     if (entry.lpOverlapped != &socket->input)
       complete_write(socket, error, entry.dwNumberOfBytesTransferred);
-    else if (socket->listen)
-      complete_accept(socket, error);
+    else if (socket->kind == Kind::listener)
+      complete_accept(static_cast<Server *>(socket), error);
     else if (socket->connect)
       complete_connect(socket, error);
     else
@@ -270,24 +256,40 @@ int tcp_bind(Socket *socket, const sockaddr *address, unsigned) {
   return 0;
 }
 
-int listen(Stream *server, int backlog, void (*callback)(Stream *, int)) {
+int listen(Server *server, int backlog, void (*callback)(Server *, int)) {
   if (::listen(server->fd, backlog)) return socket_error();
   sockaddr_storage local{};
   int size = sizeof(local);
   if (auto error = tcp_getsockname(server, reinterpret_cast<sockaddr *>(&local), &size))
     return error;
-  auto *state = new (std::nothrow) AcceptState;
-  if (!state) return -WSAENOBUFS;
-  server->accepting = state;
-  state->family = local.ss_family;
-  if (auto error = extension(server->fd, WSAID_ACCEPTEX, state->accept_ex)) return error;
+  server->family = local.ss_family;
+  if (auto error = extension(server->fd, WSAID_ACCEPTEX, server->accept_ex)) return error;
+  if (extension(server->fd, WSAID_GETACCEPTEXSOCKADDRS, server->get_addresses))
+    server->get_addresses = nullptr;
+  server->kind = Kind::listener;
   server->listen = callback;
   return post_accept(server);
 }
 
-int accept(Stream *server, Stream *peer) {
+int accept(Server *server, Stream *peer, sockaddr_storage &address) {
   if (server->accepted == invalid) return again;
-  return attach(peer->loop, peer, std::exchange(server->accepted, invalid));
+  if (int error = attach(peer->loop, peer, std::exchange(server->accepted, invalid))) return error;
+  // AcceptEx already returned both addresses. Some providers only expose
+  // AcceptEx, so retain getpeername as the fallback.
+  if (server->get_addresses) {
+    sockaddr *local{}, *remote{};
+    int local_len{}, remote_len{};
+    server->get_addresses(server->addresses, 0, server->space, server->space,
+                          &local, &local_len, &remote, &remote_len);
+    if (remote && remote_len >= address_size(remote) &&
+        remote_len <= static_cast<int>(sizeof(address))) {
+      std::memcpy(&address, remote, remote_len);
+      return 0;
+    }
+  }
+  int len = sizeof(address);
+  if (getpeername(peer->fd, reinterpret_cast<sockaddr *>(&address), &len)) address = {};
+  return 0;
 }
 
 int tcp_connect(Connect *op, Socket *socket, const sockaddr *address,
@@ -342,15 +344,13 @@ int write(Write *op, Stream *socket, const Buffer *buffers, unsigned count,
 
 void shutdown_socket(Socket *socket) {
   release(socket->fd);
-  release(socket->accepted);
+  if (socket->kind == Kind::listener) {
+    auto *server = static_cast<Server *>(socket);
+    disarm(server->loop, &server->retry);
+    release(server->accepted);
+  }
 }
 
-void finish_socket(Socket *socket) {
-  auto *state = socket->accepting;
-  if (state && state->retry.loop) {
-    state->retry.data = state;
-    close(&state->retry, [](Handle *timer) { delete static_cast<AcceptState *>(timer->data); });
-  } else
-    delete state;
-}
+// IOCP delivers all outstanding cancellations before the close is queued.
+void finish_socket(Socket *) {}
 } // namespace chtcp::detail::io

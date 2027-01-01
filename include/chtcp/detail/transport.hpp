@@ -66,7 +66,7 @@ template <class Policy> struct Transport {
             std::chrono::milliseconds timeout,
             std::function<void(const std::shared_ptr<Connection> &)> on_created = {});
     static std::shared_ptr<Connection> accept(std::shared_ptr<Runtime> runtime,
-                                              io::Stream *listener);
+                                              io::Server *listener);
 
     ~Connection();
     Connection(const Connection &) = delete;
@@ -333,12 +333,12 @@ template <class Policy> struct Transport {
 
   private:
     explicit Listener(std::shared_ptr<Runtime> runtime);
-    static void connection_callback(io::Stream *, int);
+    static void connection_callback(io::Server *, int);
     static void close_callback(io::Handle *);
 
     std::shared_ptr<Runtime> runtime_;
     std::shared_ptr<Listener> self_keep_;
-    io::Socket tcp_{};
+    io::Server tcp_{};
     AcceptCallback callback_;
     std::uint16_t port_{0};
     bool initialized_{false};

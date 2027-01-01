@@ -309,7 +309,7 @@ template <class P> int Transport<P>::Connection::initialize_on_loop() {
 }
 
 template <class P>
-auto Transport<P>::Connection::accept(std::shared_ptr<Runtime> runtime, io::Stream *listener)
+auto Transport<P>::Connection::accept(std::shared_ptr<Runtime> runtime, io::Server *listener)
     -> std::shared_ptr<Connection> {
   auto connection = std::make_shared<Connection>(std::move(runtime));
   connection->self_keep_ = connection;
@@ -318,27 +318,23 @@ auto Transport<P>::Connection::accept(std::shared_ptr<Runtime> runtime, io::Stre
     connection->close_on_loop();
     return {};
   }
-  if (io::accept(listener, io::stream(&connection->tcp_)) != 0) {
+  sockaddr_storage peer{};
+  if (io::accept(listener, &connection->tcp_, peer) != 0) {
     connection->close_on_loop();
     return {};
   }
   connection->open_.store(true, std::memory_order_release);
-  sockaddr_storage peer{};
-  int peer_size = sizeof(peer);
-  if (io::tcp_getpeername(&connection->tcp_, reinterpret_cast<sockaddr *>(&peer), &peer_size) ==
-      0) {
-    char address[INET6_ADDRSTRLEN]{};
-    if (peer.ss_family == AF_INET) {
-      auto *value = reinterpret_cast<sockaddr_in *>(&peer);
-      io::ip4_name(value, address, sizeof(address));
-      connection->remote_port_ = ntohs(value->sin_port);
-    } else if (peer.ss_family == AF_INET6) {
-      auto *value = reinterpret_cast<sockaddr_in6 *>(&peer);
-      io::ip6_name(value, address, sizeof(address));
-      connection->remote_port_ = ntohs(value->sin6_port);
-    }
-    connection->remote_address_ = address;
+  char address[INET6_ADDRSTRLEN]{};
+  if (peer.ss_family == AF_INET) {
+    auto *value = reinterpret_cast<sockaddr_in *>(&peer);
+    io::ip4_name(value, address, sizeof(address));
+    connection->remote_port_ = ntohs(value->sin_port);
+  } else if (peer.ss_family == AF_INET6) {
+    auto *value = reinterpret_cast<sockaddr_in6 *>(&peer);
+    io::ip6_name(value, address, sizeof(address));
+    connection->remote_port_ = ntohs(value->sin6_port);
   }
+  connection->remote_address_ = address;
   return connection;
 }
 
@@ -1167,7 +1163,7 @@ auto Transport<P>::Listener::create(std::shared_ptr<Runtime> runtime, std::strin
       status = io::tcp_bind(&listener->tcp_, reinterpret_cast<const sockaddr *>(&address), 0);
     if (status == 0) {
       listener->callback_ = std::move(callback);
-      status = io::listen(io::stream(&listener->tcp_), backlog, &Listener::connection_callback);
+      status = io::listen(&listener->tcp_, backlog, &Listener::connection_callback);
     }
     if (status == 0) {
       sockaddr_storage bound{};
@@ -1190,7 +1186,7 @@ auto Transport<P>::Listener::create(std::shared_ptr<Runtime> runtime, std::strin
 }
 
 template <class P>
-void Transport<P>::Listener::connection_callback(io::Stream *server, int status) {
+void Transport<P>::Listener::connection_callback(io::Server *server, int status) {
   if (status != 0) return;
   auto *listener = static_cast<Listener *>(server->data);
   auto connection = Connection::accept(listener->runtime_, server);

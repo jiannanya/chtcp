@@ -42,6 +42,25 @@ static Task<std::string> receive(TcpStream &stream, std::size_t size) {
   co_return data;
 }
 
+static void ipv6_echo() {
+  Context context;
+  auto accepted = std::make_shared<std::promise<TcpStream>>();
+  auto listener = context.listen("::1", 0, [accepted](TcpStream peer) {
+    accepted->set_value(std::move(peer));
+  });
+  if (!listener) {
+    std::cout << "IPv6 loopback unavailable, skipping IPv6 exchange\n";
+    return;
+  }
+  auto client = context.connect("::1", listener->port(), 3s).get();
+  require(client.has_value(), "IPv6 connection");
+  auto peer = accepted->get_future().get();
+  auto reading = peer.read(3s);
+  require(!client->write("v6").get(), "IPv6 write");
+  auto read = reading.get();
+  require(read && read->view() == "v6", "IPv6 exchange");
+}
+
 static void exchange() {
   auto pair = make_pair(true);
   require(!pair.client.set_no_delay(true).get(), "TCP_NODELAY");
@@ -163,6 +182,12 @@ static void tls_exchange() {
   std::string body(130000, 'a');
   auto reader = receive(pair.server, body.size());
   require(!pair.client.write(body).get() && reader.get() == body, "TLS data");
+  auto waiting = pair.server.read(3s);
+  auto conflict = pair.server.read(3s).get();
+  require(!conflict && conflict.error().code == Error::read, "reject concurrent TLS read");
+  require(!pair.client.write("ok").get(), "write after concurrent TLS read");
+  auto delivered = waiting.get();
+  require(delivered && delivered->view() == "ok", "preserve pending TLS read");
   auto wrong = make_pair();
   auto rejected = wrong.server.start_tls_server(*server, 3s);
   auto failure = wrong.client.start_tls_client(*client, "wrong.example", 3s).get();
@@ -292,6 +317,7 @@ int main() try {
   tls_exchange();
 #endif
   exchange();
+  ipv6_echo();
   many_clients();
   close_during_accept();
   deadline_mix();
