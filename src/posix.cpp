@@ -133,13 +133,23 @@ void readable(Socket *socket, std::size_t available) {
     ssize_t count = -ENOMEM;
     if (buffer.base) {
       do {
-        count = recv(socket->fd, buffer.base, buffer.len, 0);
+        count = ::read(socket->fd, buffer.base, buffer.len);
       } while (count < 0 && errno == EINTR);
       if (count == 0)
         count = eof;
       else if (count < 0)
         count = errno == EAGAIN ? 0 : -errno;
     }
+#ifdef __linux__
+    // For a run of small packets, avoid queuing new epoll notifications
+    // while the consumer is processing this one. The next read_start
+    // restores level-triggered interest, including bytes already waiting.
+    // Leave request/reply traffic and full-sized reads registered.
+    const bool short_read = count > 0 && count < 1024;
+    if (short_read && socket->short_read && socket->watching == input)
+      watch(socket, 0);
+    socket->short_read = short_read;
+#endif
     socket->receive(socket, count, &buffer);
     // Filling a right-sized allocation can exhaust a short readiness
     // notification. Only a full transport block warrants another probe.
@@ -274,9 +284,9 @@ void poll(Loop *loop, int timeout) {
       readable(socket, available);
   }
   if (!loop->ready) return;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
   // A single stream of small writes can keep completing synchronously.
-  // Avoid an empty kevent between each completion, but poll again on a
+  // Avoid an empty poll between each completion, but poll again on a
   // change of writer, a close, a due timer or the next millisecond tick.
   for (unsigned i = 0; i < 16; ++i) {
     auto *writer = loop->ready;
@@ -344,6 +354,9 @@ int read_start(Stream *socket, void (*allocate)(Handle *, std::size_t, Buffer *)
 void read_stop(Stream *socket) { socket->receive = nullptr; }
 
 int try_write(Stream *socket, const Buffer *buffers, unsigned count) {
+#ifdef __linux__
+  socket->short_read = false;
+#endif
   if (count > 16) return -EINVAL;
   if (count == 1) {
     ssize_t n;

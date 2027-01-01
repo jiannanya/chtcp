@@ -85,8 +85,13 @@ static void retained_chunks() {
   // Keep the first receive block in use while subsequent reads must own
   // their storage independently. TCP cannot coalesce the one-byte writes.
   for (unsigned i = 0; i < 64; ++i) {
+    // Exercise both orders when a stream of short reads rearms the poller.
+    auto send = [&] {
+      return pair.client.write(std::string(1, static_cast<char>(i))).get();
+    };
+    if (i % 2) require(!send(), "queue byte before rearming");
     auto reading = pair.server.read(3s);
-    require(!pair.client.write(std::string(1, static_cast<char>(i))).get(), "send retained byte");
+    if (!(i % 2)) require(!send(), "send retained byte");
     auto chunk = reading.get();
     require(chunk && chunk->size() == 1, "read retained byte");
     chunks.push_back(std::move(*chunk));

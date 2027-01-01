@@ -106,6 +106,9 @@ struct Socket : Handle {
 #ifndef _WIN32
   unsigned char watching{};
   bool queued{};
+#ifdef __linux__
+  bool short_read{};
+#endif
 #endif
   Connect *connect{};
   Write *write{};
