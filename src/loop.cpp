@@ -18,13 +18,13 @@ std::uint64_t ticks() {
 
 // An indexed heap allows stop and deadline changes without allocating a node
 // or leaving a stale entry that points into a destroyed coroutine frame.
-using Heap = std::vector<Timer *>;
-void put(Heap &heap, std::size_t i, Timer *timer) {
+using Heap = std::vector<Deadline *>;
+void put(Heap &heap, std::size_t i, Deadline *timer) {
   timer->position = i;
   heap[i] = timer;
 }
 
-void adjust(Heap &heap, std::size_t i, Timer *timer) {
+void adjust(Heap &heap, std::size_t i, Deadline *timer) {
   if (i && heap[(i - 1) / 2]->deadline > timer->deadline) {
     do {
       const auto parent = (i - 1) / 2;
@@ -60,7 +60,7 @@ void dispatch_timers(Loop *loop) {
   while (remaining-- && !loop->timers.empty()) {
     auto *timer = loop->timers.front();
     if (timer->deadline > loop->clock) break;
-    timer_stop(timer);
+    disarm(loop, timer);
     timer->callback(timer);
   }
 }
@@ -183,20 +183,25 @@ void async_send(Async *async) {
 }
 
 void dispatch_posts(Loop *loop) {
-  Async *current;
+  // Detach a batch so a callback reposting itself waits for the next turn.
+  // Claim the first item under the same lock. A lone wakeup is the hot path.
+  Async *item;
+  Async *next;
   {
     std::lock_guard lock(loop->mutex);
-    current = std::exchange(loop->posted, nullptr);
+    item = std::exchange(loop->posted, nullptr);
+    if (!item) return;
     loop->last_posted = nullptr;
+    next = item->next;
+    item->posted = false;
   }
-  while (current) {
-    auto *item = current;
-    {
-      std::lock_guard lock(loop->mutex);
-      current = item->next;
-      item->posted = false;
-    }
+  for (;;) {
     if (!item->closing) item->callback(item);
+    if (!next) break;
+    std::lock_guard lock(loop->mutex);
+    item = next;
+    next = item->next;
+    item->posted = false;
   }
 }
 
@@ -207,8 +212,7 @@ int timer_init(Loop *loop, Timer *timer) {
   return 0;
 }
 
-int timer_start(Timer *timer, void (*callback)(Timer *), std::uint64_t delay, unsigned) {
-  auto *loop = timer->loop;
+void arm(Loop *loop, Deadline *timer, void (*callback)(Deadline *), std::uint64_t delay) {
   auto &heap = loop->timers;
   timer->callback = callback;
   timer->deadline = std::min(delay, UINT64_MAX - loop->clock) + loop->clock;
@@ -217,17 +221,28 @@ int timer_start(Timer *timer, void (*callback)(Timer *), std::uint64_t delay, un
     timer->position = heap.size() - 1;
   }
   adjust(heap, timer->position, timer);
-  return 0;
 }
 
-void timer_stop(Timer *timer) {
+void disarm(Loop *loop, Deadline *timer) {
   const auto i = std::exchange(timer->position, SIZE_MAX);
   if (i == SIZE_MAX) return;
-  auto &heap = timer->loop->timers;
+  auto &heap = loop->timers;
   auto *last = heap.back();
   heap.pop_back();
   if (i != heap.size()) adjust(heap, i, last);
 }
+
+int timer_start(Timer *timer, void (*callback)(Timer *), std::uint64_t delay, unsigned) {
+  timer->callback = callback;
+  timer->alarm.data = timer;
+  arm(timer->loop, &timer->alarm, [](Deadline *alarm) {
+    auto *timer = static_cast<Timer *>(alarm->data);
+    timer->callback(timer);
+  }, delay);
+  return 0;
+}
+
+void timer_stop(Timer *timer) { disarm(timer->loop, &timer->alarm); }
 
 void queue_close(Handle *handle) {
   handle->next_close = std::exchange(handle->loop->closing, handle);

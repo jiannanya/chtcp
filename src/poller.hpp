@@ -1,5 +1,5 @@
 #pragma once
-#include <chtcp/detail/native.hpp>
+#include <chtcp/detail/io.hpp>
 
 // Platform-specific polling and socket operations run on the owning loop.
 // Only wake() can be called concurrently.

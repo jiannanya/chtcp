@@ -14,16 +14,15 @@ ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix /path/to/install
 ```
 
-### Choose an event loop
+### Native event loop
 
 The native backend uses epoll on Linux, kqueue on macOS and FreeBSD,
 and IOCP on Windows. It manages nonblocking sockets, timers and cross-thread
 notifications. Background workers handle DNS and blocking jobs.
 
-Use `-DCHTCP_BACKEND=libuv` for the compatibility backend with the libuv
-CMake package. It is the default on platforms without a native backend.
-Use separate build and install directories for different backends.
-TLS is optional with either backend.
+The event loop is selected automatically at build time. TLS is optional.
+When upgrading from 0.2, rebuild protocol adapters and their dependencies
+together, since the private transport layout changed.
 
 ### Use the installed library
 

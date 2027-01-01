@@ -82,20 +82,23 @@ Runtime::Runtime() {
     io::loop_close(&loop_);
     throw std::runtime_error("io::async_init failed: " + io_message(async_status));
   }
-  auto ready = ready_.get_future();
-  thread_ = std::thread([this] {
-    thread_id_ = std::this_thread::get_id();
-    active_runtime = this;
-    ready_.set_value();
-    io::run(&loop_, io::run_default);
-    active_runtime = nullptr;
-    if (release_on_exit_) {
-      thread_.detach();
-      io::loop_close(&loop_);
-      delete this;
-    }
-  });
-  ready.wait();
+  // The poller and its wakeup are live before thread creation. A caller
+  // can enqueue work immediately, even if the thread has not started yet.
+  try {
+    thread_ = std::thread([this] {
+      active_runtime = this;
+      io::run(&loop_, io::run_default);
+      active_runtime = nullptr;
+      if (release_on_exit_) {
+        thread_.detach();
+        io::loop_close(&loop_);
+        delete this;
+      }
+    });
+  } catch (...) {
+    io::loop_close(&loop_);
+    throw;
+  }
 }
 
 Runtime::~Runtime() { stop(); }
@@ -106,6 +109,9 @@ void Runtime::post_remote(std::function<void()> callback) {
     std::lock_guard lock(queue_mutex_);
     if (stopping_) return;
     queue_.push_back(std::move(callback));
+    // Only the first producer since the last batch swap needs to wake
+    // the loop. All later posts travel with that batch.
+    if (queue_.size() != 1) return;
   }
   io::async_send(&async_);
 }
@@ -150,7 +156,7 @@ void Runtime::stop() {
   io::loop_close(&loop_);
 }
 
-bool Runtime::on_loop_thread() const noexcept { return thread_id_ == std::this_thread::get_id(); }
+bool Runtime::on_loop_thread() const noexcept { return active_runtime == this; }
 
 Runtime *current_runtime() noexcept { return active_runtime; }
 

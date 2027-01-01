@@ -50,8 +50,6 @@ private:
   // Loop-thread-only scratch for the batch currently being drained.
   std::vector<std::function<void()>> drain_scratch_;
   std::thread thread_;
-  std::thread::id thread_id_{};
-  std::promise<void> ready_;
   std::atomic_bool stopping_{false};
   bool release_on_exit_{false};
 
@@ -97,39 +95,29 @@ inline auto resume_on(Runtime &runtime) { return ResumeOnAwaiter(&runtime); }
 char *try_read_block(bool short_lived) noexcept;
 extern thread_local std::coroutine_handle<> *following_read;
 
-struct SleepState {
-  io::Timer timer{};
-  std::shared_ptr<SleepState> self_keep;
-  std::coroutine_handle<> continuation;
-};
-
+// Both Task implementations keep the suspended frame alive even when
+// the caller discards its task. The close callback is its last timer user.
 struct SleepAwaiter {
   std::chrono::milliseconds duration;
-  std::shared_ptr<SleepState> state{std::make_shared<SleepState>()};
+  io::Timer timer{};
+
   bool await_ready() const noexcept { return duration.count() <= 0; }
   void await_suspend(std::coroutine_handle<> continuation) {
-    state->continuation = continuation;
     if (auto *runtime = detail::current_runtime()) {
-      state->self_keep = state;
-      state->timer.data = state.get();
-      io::timer_init(runtime->loop(), &state->timer);
+      timer.data = continuation.address();
+      io::timer_init(runtime->loop(), &timer);
       io::timer_start(
-          &state->timer,
+          &timer,
           [](io::Timer *timer) {
-            io::timer_stop(timer);
-            io::close(io::handle(timer), [](io::Handle *handle) {
-              auto *state = static_cast<SleepState *>(handle->data);
-              auto self = state->self_keep;
-              state->self_keep.reset();
-              state->continuation.resume();
+            io::close(timer, [](io::Handle *handle) {
+              std::coroutine_handle<>::from_address(handle->data).resume();
             });
           },
-          static_cast<std::uint64_t>(std::max<std::int64_t>(1, duration.count())), 0);
+          static_cast<std::uint64_t>(duration.count()), 0);
     } else {
-      auto state_copy = state;
-      std::thread([state_copy, duration = duration] {
+      std::thread([continuation, duration = duration] {
         std::this_thread::sleep_for(duration);
-        state_copy->continuation.resume();
+        continuation.resume();
       }).detach();
     }
   }

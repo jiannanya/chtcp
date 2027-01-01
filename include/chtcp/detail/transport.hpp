@@ -216,7 +216,6 @@ template <class Policy> struct Transport {
     static Task<Result<ReadChunk>> failed_read(ErrorInfo error);
     Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout, bool short_lived = false);
     void close_on_loop();
-    void close_handles();
     void finish_connect(Result<std::shared_ptr<Connection>> result);
     void finish_read(Result<ReadChunk> result);
 
@@ -224,8 +223,8 @@ template <class Policy> struct Transport {
     static void read_callback(io::Stream *, std::ptrdiff_t, const io::Buffer *);
     static void write_callback(io::Write *, int);
     static void close_callback(io::Handle *);
-    static void read_timeout(io::Timer *);
-    static void write_timeout(io::Timer *);
+    static void read_timeout(io::Deadline *);
+    static void write_timeout(io::Deadline *);
 
     void schedule_idle_cleanup();
     void cancel_idle_cleanup();
@@ -233,11 +232,8 @@ template <class Policy> struct Transport {
     std::shared_ptr<Runtime> runtime_;
     std::shared_ptr<Connection> self_keep_;
     io::Socket tcp_{};
-    io::Timer read_timer_{};
-    io::Timer write_timer_{};
-    bool tcp_initialized_{false};
-    bool read_timer_initialized_{false};
-    bool write_timer_initialized_{false};
+    io::Deadline read_timer_{this};
+    io::Deadline write_timer_{this};
     bool closing_{false};
     std::atomic_bool open_{false};
     [[no_unique_address]] typename Policy::Activity activity{};
@@ -253,7 +249,6 @@ template <class Policy> struct Transport {
     std::uint16_t remote_port_{0};
     // Small writes yield after 64 successes to let the loop run timers and I/O.
     std::uint16_t immediate_writes_{0};
-    int closing_handles_{0};
 
 #ifdef CHTCP_HAS_TLS
     static constexpr std::size_t tls_scratch_size = tls_record_size;

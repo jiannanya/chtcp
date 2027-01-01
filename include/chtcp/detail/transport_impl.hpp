@@ -46,12 +46,13 @@ template <class P> bool Transport<P>::Connection::PendingRead::start() {
   // The running Task keeps this awaiter alive until it is resumed. I/O
   // stores the connection, and completion unlinks the awaiter before resuming.
   connection->pending_read_ = this;
-  io::timer_start(&connection->read_timer_, &Connection::read_timeout, timeout_ms(timeout), 0);
+  io::arm(connection->tcp_.loop, &connection->read_timer_, &Connection::read_timeout,
+          timeout_ms(timeout));
   const int status = io::read_start(io::stream(&connection->tcp_), &Connection::allocate,
                                     &Connection::read_callback);
   if (status != 0) {
     connection->pending_read_ = nullptr;
-    io::timer_stop(&connection->read_timer_);
+    io::disarm(connection->tcp_.loop, &connection->read_timer_);
     start_error = status;
     return false;
   }
@@ -200,7 +201,8 @@ template <class P> struct Transport<P>::ConnectAwaiter {
       pending->self_keep.reset();
       return;
     }
-    io::timer_start(&connection->read_timer_, &Connection::read_timeout, timeout_ms(timeout), 0);
+    io::arm(connection->tcp_.loop, &connection->read_timer_, &Connection::read_timeout,
+            timeout_ms(timeout));
 
     if (!pending->lookup) {
       start_tcp_connect(pending.get());
@@ -288,7 +290,7 @@ void Transport<P>::Connection::finish_connect(Result<std::shared_ptr<Connection>
   auto pending = std::exchange(pending_connect_, {});
   if (!pending || pending->completed) return;
   pending->completed = true;
-  if (read_timer_initialized_) io::timer_stop(&read_timer_);
+  io::disarm(tcp_.loop, &read_timer_);
   pending->result = std::move(result);
   auto continuation = pending->continuation;
   if (pending->result)
@@ -302,16 +304,7 @@ template <class P> int Transport<P>::Connection::initialize_on_loop() {
   int status = io::tcp_init(runtime_->loop(), &tcp_);
   if (status != 0) return status;
   runtime_->track_socket();
-  tcp_initialized_ = true;
   tcp_.data = this;
-  status = io::timer_init(runtime_->loop(), &read_timer_);
-  if (status != 0) return status;
-  read_timer_initialized_ = true;
-  read_timer_.data = this;
-  status = io::timer_init(runtime_->loop(), &write_timer_);
-  if (status != 0) return status;
-  write_timer_initialized_ = true;
-  write_timer_.data = this;
   return 0;
 }
 
@@ -443,21 +436,19 @@ template <class P> bool Transport<P>::WriteAwaiter::start(io::Write *submission)
   connection->cleanup_scheduled_ = false;
   connection->pending_write_ = this;
   connection->immediate_writes_ = 0;
-  io::timer_start(&connection->write_timer_, &Connection::write_timeout, timeout_ms(timeout), 0);
+  io::arm(connection->tcp_.loop, &connection->write_timer_, &Connection::write_timeout,
+          timeout_ms(timeout));
   const int status = submit(submission);
   if (status == 0) return true;
   connection->pending_write_ = nullptr;
-  io::timer_stop(&connection->write_timer_);
+  io::disarm(connection->tcp_.loop, &connection->write_timer_);
   result = {WriteStatus::start_failed, status};
   return false;
 }
 
 template <class P> int Transport<P>::WriteAwaiter::submit(io::Write *submission) {
   io::Buffer buffers[3];
-  unsigned count = framing.gather(buffers, data, tail, offset);
-#if defined(_WIN32) && !defined(CHTCP_NATIVE)
-  count = io::write_window(buffers, count, offset);
-#endif
+  const unsigned count = framing.gather(buffers, data, tail, offset);
   return io::write(submission, io::stream(&connection->tcp_), buffers, count,
                    &Connection::write_callback);
 }
@@ -516,32 +507,30 @@ template <class P> void Transport<P>::Connection::schedule_idle_cleanup() {
 #endif
   // Reuse the inactive write timer between exchanges. Leave the read
   // timeout untouched. Hot connections reuse their buffers without churn.
-  cleanup_scheduled_ = io::timer_start(
-                           &write_timer_,
-                           [](io::Timer *timer) {
-                             auto *connection = static_cast<Connection *>(timer->data);
-                             connection->cleanup_scheduled_ = false;
-                             connection->trim();
+  io::arm(tcp_.loop, &write_timer_, [](io::Deadline *timer) {
+    auto *connection = static_cast<Connection *>(timer->data);
+    connection->cleanup_scheduled_ = false;
+    connection->trim();
 #ifdef CHTCP_HAS_TLS
-                             // OpenSSL retains buffers with pending data and recreates freed
-                             // buffers on the next read or write.
-                             if (connection->ssl_) release_idle_tls(connection->ssl_);
+    // OpenSSL retains buffers with pending data and recreates freed
+    // buffers on the next read or write.
+    if (connection->ssl_) release_idle_tls(connection->ssl_);
 #endif
-                           },
-                           250, 0) == 0;
+  }, 250);
+  cleanup_scheduled_ = true;
 }
 
 template <class P> void Transport<P>::Connection::cancel_idle_cleanup() {
   if (!cleanup_scheduled_) return;
   cleanup_scheduled_ = false;
-  if (!pending_write_ && !closing_) io::timer_stop(&write_timer_);
+  if (!pending_write_ && !closing_) io::disarm(tcp_.loop, &write_timer_);
 }
 
 template <class P> void Transport<P>::Connection::finish_read(Result<ReadChunk> result) {
   auto *pending = std::exchange(pending_read_, nullptr);
   if (!pending) return;
   if (cleanup_scheduled_) cancel_idle_cleanup();
-  io::timer_stop(&read_timer_);
+  io::disarm(tcp_.loop, &read_timer_);
   // start() unlinks the pending read if io::read_start fails.
   io::read_stop(io::stream(&tcp_));
   // await_resume moves the result before this callback returns.
@@ -552,23 +541,16 @@ template <class P> void Transport<P>::Connection::finish_read(Result<ReadChunk> 
 template <class P> void Transport<P>::Connection::write_callback(io::Write *request, int status) {
   auto *pending = static_cast<WriteAwaiter *>(request->data);
   auto *connection = pending->connection;
-#if defined(_WIN32) && !defined(CHTCP_NATIVE)
-  // The original timer covers the whole write, including every resubmission.
-  if (!status && !pending->result && pending->offset != SIZE_MAX) {
-    if (!connection->open())
-      pending->result = {WriteStatus::cancelled};
-    else if ((status = pending->submit(request)) == 0)
-      return;
-  }
-#endif
   connection->pending_write_ = nullptr;
-  if (!connection->closing_) io::timer_stop(&connection->write_timer_);
+  if (!connection->closing_) io::disarm(connection->tcp_.loop, &connection->write_timer_);
   if (status != 0 && !pending->result) pending->result = {WriteStatus::failed, status};
   pending->continuation.resume();
 }
 
-template <class P> void Transport<P>::Connection::read_timeout(io::Timer *timer) {
+template <class P> void Transport<P>::Connection::read_timeout(io::Deadline *timer) {
   auto *connection = static_cast<Connection *>(timer->data);
+  // A continuation may immediately check open() or try another operation.
+  connection->open_.store(false, std::memory_order_release);
   if (connection->pending_connect_) {
     auto pending = connection->pending_connect_;
     if (pending->lookup) io::cancel(&pending->lookup->request);
@@ -580,7 +562,7 @@ template <class P> void Transport<P>::Connection::read_timeout(io::Timer *timer)
   connection->close_on_loop();
 }
 
-template <class P> void Transport<P>::Connection::write_timeout(io::Timer *timer) {
+template <class P> void Transport<P>::Connection::write_timeout(io::Deadline *timer) {
   auto *connection = static_cast<Connection *>(timer->data);
   if (auto *pending = connection->pending_write_) pending->result = {WriteStatus::timeout};
   connection->close_on_loop();
@@ -1096,39 +1078,20 @@ template <class P> void Transport<P>::Connection::close_on_loop() {
   // the owner of their buffers, after I/O has finished using them.
   if (pending_write_ && !pending_write_->result) pending_write_->result = {WriteStatus::cancelled};
   if (pending_connect_) finish_connect(ErrorInfo{Error::cancelled, "Connection closed"});
-  close_handles();
-}
-
-template <class P> void Transport<P>::Connection::close_handles() {
-#if defined(_WIN32) && !defined(CHTCP_NATIVE)
-  if (pending_write_ && io::defer_write_close(&tcp_)) {
-    // The write callback still owns the payload. It will leave the retry
-    // timer armed while closing, even if completion wins the race.
-    const auto retry = [](io::Timer *timer) {
-      static_cast<Connection *>(timer->data)->close_handles();
-    };
-    if (io::timer_start(&write_timer_, retry, 1, 0) == 0) return;
+  if (!tcp_.loop) {
+    self_keep_.reset();
+    return;
   }
-#endif
-  closing_handles_ = 0;
-  const auto close_handle = [this](io::Handle *handle) {
-    if (!io::is_closing(handle)) {
-      ++closing_handles_;
-      io::close(handle, &Connection::close_callback);
-    }
-  };
-  if (tcp_initialized_) {
-    runtime_->untrack_socket();
-    close_handle(io::handle(&tcp_));
-  }
-  if (read_timer_initialized_) close_handle(io::handle(&read_timer_));
-  if (write_timer_initialized_) close_handle(io::handle(&write_timer_));
-  if (closing_handles_ == 0) self_keep_.reset();
+  // Unlink both embedded deadlines before releasing the socket, including
+  // on Windows where outstanding operations can delay its close callback.
+  io::disarm(tcp_.loop, &read_timer_);
+  io::disarm(tcp_.loop, &write_timer_);
+  runtime_->untrack_socket();
+  io::close(&tcp_, &Connection::close_callback);
 }
 
 template <class P> void Transport<P>::Connection::close_callback(io::Handle *handle) {
-  auto *connection = static_cast<Connection *>(handle->data);
-  if (connection && --connection->closing_handles_ == 0) connection->self_keep_.reset();
+  static_cast<Connection *>(handle->data)->self_keep_.reset();
 }
 
 template <class P> bool Transport<P>::Connection::open() const noexcept {

@@ -1,108 +1,215 @@
 #pragma once
 
-#ifdef CHTCP_NATIVE
-#include <chtcp/detail/native.hpp>
-#else
-
-// Only this backend binding depends on the event library. All names below
-// are private to the implementation and resolved at compile time.
-#include <uv.h>
-#include <cstddef>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstddef>
+#include <cerrno>
+#include <limits>
+#include <mutex>
+#include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace chtcp::detail::io {
 
-using Async = uv_async_t;
-using Buffer = uv_buf_t;
-using Connect = uv_connect_t;
-using Lookup = uv_getaddrinfo_t;
-using Handle = uv_handle_t;
-using Loop = uv_loop_t;
-using Descriptor = uv_os_fd_t;
-using Request = uv_req_t;
-using Stream = uv_stream_t;
-using Socket = uv_tcp_t;
-using Timer = uv_timer_t;
-using Work = uv_work_t;
-using Write = uv_write_t;
+struct Loop;
+struct Socket;
+struct Timer;
+struct Write;
+struct Async;
+struct Connect;
+using Stream = Socket;
 
-inline constexpr auto run_default = UV_RUN_DEFAULT;
-inline constexpr auto eof = UV_EOF;
-inline constexpr auto timed_out = UV_ETIMEDOUT;
-inline constexpr auto again = UV_EAGAIN;
-inline constexpr auto not_supported = UV_ENOSYS;
-
-inline constexpr auto accept = &uv_accept;
-inline constexpr auto async_init = &uv_async_init;
-inline constexpr auto async_send = &uv_async_send;
-inline void cancel(Lookup *request) { uv_cancel(reinterpret_cast<Request *>(request)); }
-template <class T> inline Handle *handle(T *value) { return reinterpret_cast<Handle *>(value); }
-inline Stream *stream(Socket *value) { return reinterpret_cast<Stream *>(value); }
 #ifdef _WIN32
-// Limit the bytes that one overlapped send can pin. Save the offset into
-// the original gather list so the same request can submit the next window.
-inline unsigned write_window(Buffer *buffers, unsigned count, std::size_t &offset) {
-  constexpr std::size_t window = 256 * 1024;
-  auto left = window;
-  for (unsigned i = 0; i < count; ++i) {
-    if (buffers[i].len > left) {
-      offset += window;
-      if (!left) return i;
-      buffers[i].len = static_cast<decltype(buffers[i].len)>(left);
-      return i + 1;
-    }
-    left -= buffers[i].len;
-  }
-  offset = SIZE_MAX;
-  return count;
-}
-
-// A very recent overlapped send can still be entering the provider's
-// queue. Give cancellation another turn if no request is visible yet.
-inline bool defer_write_close(Socket *socket) {
-  Descriptor fd;
-  if (!uv_stream_get_write_queue_size(stream(socket)) || uv_fileno(handle(socket), &fd))
-    return false;
-  if (CancelIoEx(fd, nullptr) || GetLastError() != ERROR_NOT_FOUND) return false;
-  uv_update_time(socket->loop);
-  return true;
-}
+using Descriptor = HANDLE;
+using NativeSocket = SOCKET;
+constexpr auto invalid = INVALID_SOCKET;
+constexpr int again = -WSAEWOULDBLOCK;
+constexpr int timed_out = -WSAETIMEDOUT;
+#else
+using Descriptor = int;
+using NativeSocket = int;
+constexpr int invalid = -1;
+constexpr int again = -EAGAIN;
+constexpr int timed_out = -ETIMEDOUT;
 #endif
-inline constexpr auto close = &uv_close;
-inline constexpr auto descriptor = &uv_fileno;
-inline constexpr auto free_addresses = &uv_freeaddrinfo;
-inline constexpr auto ip4_addr = &uv_ip4_addr;
-inline constexpr auto ip4_name = &uv_ip4_name;
-inline constexpr auto ip6_addr = &uv_ip6_addr;
-inline constexpr auto ip6_name = &uv_ip6_name;
-inline constexpr auto is_closing = &uv_is_closing;
-inline constexpr auto listen = &uv_listen;
-inline constexpr auto loop_close = &uv_loop_close;
-inline constexpr auto loop_init = &uv_loop_init;
-inline constexpr auto resolve_message = &uv_strerror;
-inline constexpr auto message = &uv_strerror;
-inline constexpr auto now = &uv_now;
-inline constexpr auto parse_ip = &uv_inet_pton;
-inline constexpr auto queue_work = &uv_queue_work;
-inline constexpr auto read_start = &uv_read_start;
-inline constexpr auto read_stop = &uv_read_stop;
-inline constexpr auto recv_buffer_size = &uv_recv_buffer_size;
-inline constexpr auto resolve = &uv_getaddrinfo;
-inline constexpr auto run = &uv_run;
-inline constexpr auto send_buffer_size = &uv_send_buffer_size;
-inline constexpr auto system_error = &uv_translate_sys_error;
-inline constexpr auto tcp_bind = &uv_tcp_bind;
-inline constexpr auto tcp_connect = &uv_tcp_connect;
-inline constexpr auto tcp_getpeername = &uv_tcp_getpeername;
-inline constexpr auto tcp_getsockname = &uv_tcp_getsockname;
-inline constexpr auto tcp_init = &uv_tcp_init;
-inline constexpr auto tcp_init_ex = &uv_tcp_init_ex;
-inline constexpr auto tcp_nodelay = &uv_tcp_nodelay;
-inline constexpr auto timer_init = &uv_timer_init;
-inline constexpr auto timer_start = &uv_timer_start;
-inline constexpr auto timer_stop = &uv_timer_stop;
-inline constexpr auto try_write = &uv_try_write;
-inline constexpr auto write = &uv_write;
+constexpr int eof = -4095;
+constexpr int not_supported = -4094;
+constexpr int run_default = 0;
+
+struct Buffer {
+  char *base;
+  std::size_t len;
+};
+
+enum class Kind : unsigned char { socket, timer, async };
+
+struct Handle {
+  void *data{};
+  Loop *loop{};
+  Handle *next_close{};
+  void (*on_close)(Handle *){};
+  Kind kind{};
+  bool closing{};
+};
+
+// A socket owns its deadlines and keeps the loop alive while they are
+// armed. Only independent timers need an additional closeable handle.
+struct Deadline {
+  void *data{};
+  void (*callback)(Deadline *){};
+  std::uint64_t deadline{};
+  std::size_t position{SIZE_MAX};
+};
+
+struct Timer : Handle {
+  Deadline alarm{};
+  void (*callback)(Timer *){};
+};
+
+struct Async : Handle {
+  void (*callback)(Async *){};
+  Async *next{};
+  bool posted{};
+};
+
+struct Connect {
+  void *data{};
+  void (*callback)(Connect *, int){};
+};
+
+struct Write {
+#ifdef _WIN32
+  OVERLAPPED output{};
+#endif
+  void *data{};
+  void (*callback)(Write *, int){};
+  std::array<Buffer, 3> buffers;
+  unsigned count{};
+};
+
+struct Socket : Handle {
+  NativeSocket fd{invalid};
+  NativeSocket accepted{invalid};
+  Connect *connect{};
+  Write *write{};
+  void (*allocate)(Handle *, std::size_t, Buffer *){};
+  void (*receive)(Stream *, std::ptrdiff_t, const Buffer *){};
+  void (*listen)(Stream *, int){};
+#ifdef _WIN32
+  // A socket is a listener, a connecting client or a connected stream.
+  // These three roles never need concurrent input operations.
+  OVERLAPPED input{};
+  struct AcceptState *accepting{};
+  bool reading{};
+  unsigned outstanding{};
+#else
+  unsigned watching{};
+  Socket *next_ready{};
+  int result{};
+  bool queued{};
+#endif
+};
+
+struct Work {
+  void *data{};
+  void (*execute)(Work *){};
+  void (*complete)(Work *, int){};
+  Async done{};
+  Work *next{};
+};
+
+struct Lookup {
+  void *data{};
+  Work work;
+  void (*complete)(Lookup *, int, addrinfo *){};
+  const char *host{};
+  const char *service{};
+  addrinfo hints{};
+  addrinfo *addresses{};
+  std::atomic_bool cancelled{};
+  int result{};
+};
+
+struct Loop {
+  std::uint64_t clock{};
+  std::vector<Deadline *> timers;
+  Handle *closing{};
+  unsigned handles{};
+  std::mutex mutex;
+  Async *posted{};
+  Async *last_posted{};
+#ifdef _WIN32
+  HANDLE port{};
+#else
+  int poller{-1};
+  int wake{-1};
+  Socket *ready{};
+  Socket *last_ready{};
+#endif
+};
+
+inline Handle *handle(Handle *h) { return h; }
+inline Stream *stream(Socket *s) { return s; }
+inline bool is_closing(const Handle *h) { return h->closing; }
+inline std::uint64_t now(const Loop *loop) { return loop->clock; }
+inline int system_error(int code) { return -code; }
+const char *message(int status);
+const char *resolve_message(int status);
+
+int loop_init(Loop *);
+void loop_close(Loop *);
+void run(Loop *, int);
+void close(Handle *, void (*)(Handle *));
+int async_init(Loop *, Async *, void (*)(Async *));
+void async_send(Async *);
+void arm(Loop *, Deadline *, void (*)(Deadline *), std::uint64_t delay);
+void disarm(Loop *, Deadline *);
+int timer_init(Loop *, Timer *);
+int timer_start(Timer *, void (*)(Timer *), std::uint64_t, unsigned);
+void timer_stop(Timer *);
+
+int queue_work(Loop *, Work *, void (*)(Work *), void (*)(Work *, int));
+int resolve(Loop *, Lookup *, void (*)(Lookup *, int, addrinfo *), const char *, const char *,
+            const addrinfo *);
+inline void cancel(Lookup *request) { request->cancelled.store(true); }
+inline void free_addresses(addrinfo *addresses) { freeaddrinfo(addresses); }
+
+int parse_ip(int family, const char *text, void *output);
+int ip4_addr(const char *, int, sockaddr_in *);
+int ip6_addr(const char *, int, sockaddr_in6 *);
+void ip4_name(const sockaddr_in *, char *, std::size_t);
+void ip6_name(const sockaddr_in6 *, char *, std::size_t);
+
+int tcp_init(Loop *, Socket *);
+int tcp_init_ex(Loop *, Socket *, int family);
+int tcp_connect(Connect *, Socket *, const sockaddr *, void (*)(Connect *, int));
+int tcp_bind(Socket *, const sockaddr *, unsigned);
+int listen(Stream *, int, void (*)(Stream *, int));
+int accept(Stream *, Stream *);
+int tcp_getsockname(Socket *, sockaddr *, int *);
+int tcp_getpeername(Socket *, sockaddr *, int *);
+int tcp_nodelay(Socket *, int);
+int descriptor(const Handle *, Descriptor *);
+int send_buffer_size(Handle *, int *);
+int recv_buffer_size(Handle *, int *);
+
+int read_start(Stream *, void (*)(Handle *, std::size_t, Buffer *),
+               void (*)(Stream *, std::ptrdiff_t, const Buffer *));
+void read_stop(Stream *);
+int try_write(Stream *, const Buffer *, unsigned);
+int write(Write *, Stream *, const Buffer *, unsigned, void (*)(Write *, int));
 
 } // namespace chtcp::detail::io
-#endif

@@ -1,9 +1,6 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
-if("@CHTCP_BACKEND@" STREQUAL "libuv")
-  find_dependency(libuv CONFIG)
-endif()
 if(@CHTCP_ENABLE_TLS@)
   find_dependency(OpenSSL 3)
 endif()

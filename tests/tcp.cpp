@@ -222,6 +222,61 @@ static void close_during_accept() {
   require(data && data->view() == "x", "accepted socket survives listener close");
 }
 
+static Task<void> expired_stream(TcpStream &stream) {
+  auto read = co_await stream.read(30ms);
+  require(!read && read.error().code == Error::timeout, "read deadline");
+  require(!stream.open(), "timeout closes before resuming the reader");
+  auto late = co_await stream.write("too late");
+  require(late.code == Error::cancelled, "reject reentrant write after timeout");
+}
+
+static void overlapping_deadlines() {
+  auto pair = make_pair();
+  expired_stream(pair.client).get();
+
+  // Both deadlines belong to one socket. Firing either must unlink the
+  // other before releasing the connection, even with a send in flight.
+  for (const bool read_first : {true, false}) {
+    auto blocked = make_pair();
+    auto writing = blocked.client.write(std::string(16 * 1024 * 1024, 'w'),
+                                        read_first ? 5s : 100ms);
+    auto reading = blocked.client.read(read_first ? 100ms : 5s);
+    auto result = reading.get();
+    require(!result && result.error().code == (read_first ? Error::timeout : Error::cancelled),
+            "read and write deadlines are independent");
+    require(writing.get().code == (read_first ? Error::cancelled : Error::timeout),
+            "opposite deadline cancels blocked write");
+    require(!blocked.client.open(), "expired duplex stream");
+  }
+}
+
+static Task<void> detached_sleep(TcpStream &stream, std::shared_ptr<std::promise<bool>> done) {
+  auto input = co_await stream.read(3s);
+  co_await chtcp::sleep_for(5ms);
+  done->set_value(input && input->view() == "x");
+}
+
+static void concurrent_submissions() {
+  auto pair = make_pair();
+  std::vector<std::future<void>> producers;
+  for (int i = 0; i < 6; ++i) {
+    producers.push_back(std::async(std::launch::async, [&] {
+      for (int batch = 0; batch < 16; ++batch) {
+        std::vector<Task<ErrorInfo>> options;
+        for (int n = 0; n < 16; ++n) options.push_back(pair.client.set_no_delay(true));
+        for (auto &op : options) require(!op.get(), "concurrent post");
+      }
+    }));
+  }
+  for (auto &producer : producers) producer.get();
+  auto done = std::make_shared<std::promise<bool>>();
+  auto resumed = done->get_future();
+  (void)detached_sleep(pair.server, done);
+  require(!pair.client.write("x").get(), "trigger abandoned timer");
+  require(resumed.wait_for(3s) == std::future_status::ready && resumed.get(),
+          "a discarded task still owns its pending timer");
+}
+
 static void blocked_write_timeout() {
   auto pair = make_pair();
   auto error = pair.client.write(std::string(16 * 1024 * 1024, 'p'), 60ms).get();
@@ -240,6 +295,8 @@ int main() try {
   many_clients();
   close_during_accept();
   deadline_mix();
+  overlapping_deadlines();
+  concurrent_submissions();
   blocked_write_timeout();
   timeouts_and_close();
   cancel_immediate_writes();
