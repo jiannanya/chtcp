@@ -181,6 +181,26 @@ static void deadline_mix() {
   }
 }
 
+static void close_during_accept() {
+  Context ctx;
+  auto listener = std::make_shared<TcpListener>();
+  auto accepted = std::make_shared<std::promise<TcpStream>>();
+  auto result =
+      ctx.listen("127.0.0.1", 0, [weak = std::weak_ptr(listener), accepted](TcpStream peer) {
+        if (auto owner = weak.lock()) owner->close();
+        accepted->set_value(std::move(peer));
+      });
+  require(result.has_value(), "listen for single peer");
+  *listener = std::move(*result);
+  auto client = ctx.connect("127.0.0.1", listener->port()).get();
+  require(client.has_value(), "single connection");
+  auto peer = accepted->get_future().get();
+  auto reading = peer.read(3s);
+  require(!client->write("x").get(), "write after listener closes");
+  auto data = reading.get();
+  require(data && data->view() == "x", "accepted socket survives listener close");
+}
+
 static void blocked_write_timeout() {
   auto pair = make_pair();
   auto error = pair.client.write(std::string(16 * 1024 * 1024, 'p'), 60ms).get();
@@ -194,6 +214,7 @@ int main() try {
 #endif
   exchange();
   many_clients();
+  close_during_accept();
   deadline_mix();
   blocked_write_timeout();
   timeouts_and_close();

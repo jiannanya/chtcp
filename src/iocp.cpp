@@ -1,0 +1,354 @@
+#include "poller.hpp"
+#include <algorithm>
+#include <climits>
+#include <new>
+#include <utility>
+
+namespace chtcp::detail::io {
+
+struct AcceptState {
+  static constexpr DWORD space = sizeof(sockaddr_storage) + 16;
+  char addresses[2 * space];
+  LPFN_ACCEPTEX accept_ex{};
+  Timer retry;
+  int family{};
+};
+
+int socket_error() { return -WSAGetLastError(); }
+
+const char *message(int status) {
+  thread_local char text[512];
+  const DWORD code = static_cast<DWORD>(status < 0 ? -status : status);
+  DWORD len = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                             code, 0, text, sizeof(text), nullptr);
+  if (!len) return "Socket operation failed";
+  while (len && (text[len - 1] == '\n' || text[len - 1] == '\r')) text[--len] = 0;
+  return text;
+}
+const char *resolve_message(int status) { return message(status); }
+
+int init_poller(Loop *loop) {
+  WSADATA info{};
+  if (const int status = WSAStartup(MAKEWORD(2, 2), &info)) return -status;
+  loop->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+  if (loop->port) return 0;
+  const auto error = -static_cast<int>(GetLastError());
+  WSACleanup();
+  return error;
+}
+
+void destroy_poller(Loop *loop) {
+  CloseHandle(loop->port);
+  WSACleanup();
+}
+
+void wake(Loop *loop) { PostQueuedCompletionStatus(loop->port, 0, 0, nullptr); }
+
+namespace {
+SOCKET create(int family) {
+  return WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+
+void release(SOCKET &fd) {
+  if (fd != invalid) closesocket(std::exchange(fd, invalid));
+}
+
+int attach(Loop *loop, Socket *socket, SOCKET fd) {
+  if (fd == invalid) return socket_error();
+  u_long nonblocking = 1;
+  int error = 0;
+  if (ioctlsocket(fd, FIONBIO, &nonblocking))
+    error = socket_error();
+  else if (!CreateIoCompletionPort(reinterpret_cast<HANDLE>(fd), loop->port,
+                                   reinterpret_cast<ULONG_PTR>(socket), 0))
+    error = -static_cast<int>(GetLastError());
+  if (error)
+    closesocket(fd);
+  else
+    socket->fd = fd;
+  return error;
+}
+
+template <class T> int extension(SOCKET fd, GUID guid, T &function) {
+  DWORD bytes{};
+  return WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &function,
+                  sizeof(function), &bytes, nullptr, nullptr)
+             ? socket_error()
+             : 0;
+}
+
+int address_size(const sockaddr *address) {
+  return address->sa_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+}
+
+// Leave completion notifications enabled even on synchronous success. Only
+// the IOCP dispatch path may complete a successfully submitted operation.
+int submitted(Socket *socket, bool success) {
+  if (!success) {
+    const int error = socket_error();
+    if (error != -WSA_IO_PENDING) return error;
+  }
+  ++socket->outstanding;
+  return 0;
+}
+
+int post_accept(Socket *server) {
+  auto *state = server->accepting;
+  server->accepted = create(state->family);
+  if (server->accepted == invalid) return socket_error();
+  server->input = {};
+  DWORD bytes{};
+  const auto result = state->accept_ex(server->fd, server->accepted, state->addresses, 0,
+                                       state->space, state->space, &bytes, &server->input);
+  const int error = submitted(server, result != FALSE);
+  if (error) release(server->accepted);
+  return error;
+}
+
+// Recover from a transient resource failure while replenishing AcceptEx.
+// No further notification will arrive until another request is posted.
+void rearm_accept(Socket *server) {
+  if (server->closing) return;
+  const int error = post_accept(server);
+  if (!error) return;
+  server->listen(server, error);
+  if (server->closing) return;
+  auto &retry = server->accepting->retry;
+  if (!retry.loop) {
+    timer_init(server->loop, &retry);
+    retry.data = server;
+  }
+  timer_start(
+      &retry, [](Timer *timer) { rearm_accept(static_cast<Socket *>(timer->data)); }, 50, 0);
+}
+
+void complete_accept(Socket *server, int status) {
+  if (server->closing) return;
+  if (!status && setsockopt(server->accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                            reinterpret_cast<const char *>(&server->fd), sizeof(server->fd)))
+    status = socket_error();
+  server->listen(server, status);
+  release(server->accepted);
+  rearm_accept(server);
+}
+
+void complete_connect(Socket *socket, int status) {
+  auto *op = std::exchange(socket->connect, nullptr);
+  if (!status && setsockopt(socket->fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0))
+    status = socket_error();
+  op->callback(op, status);
+}
+
+// A zero-byte receive signals readiness without reserving a payload buffer
+// on every idle connection. Read into the shared pool only on completion.
+int post_read(Socket *socket) {
+  socket->input = {};
+  WSABUF buffer{};
+  DWORD flags = 0;
+  int status = WSARecv(socket->fd, &buffer, 1, nullptr, &flags, &socket->input, nullptr);
+  const int error = submitted(socket, status == 0);
+  socket->reading = !error;
+  return error;
+}
+
+void complete_read(Socket *socket, int status) {
+  // A callback can synchronously arm the next read. Keep reading set until
+  // this burst ends, so it cannot post a second operation on the same input.
+  for (unsigned i = 0; i < 32 && socket->receive && !socket->closing; ++i) {
+    Buffer buffer{};
+    int count = status;
+    if (!status) {
+      socket->allocate(socket, 65536, &buffer);
+      if (buffer.base) {
+        count = recv(socket->fd, buffer.base, static_cast<int>(buffer.len), 0);
+        if (count == 0)
+          count = eof;
+        else if (count == SOCKET_ERROR) {
+          count = socket_error();
+          if (count == again) count = 0;
+        }
+      } else
+        count = -WSAENOBUFS;
+    }
+    socket->receive(socket, count, &buffer);
+    if (count <= 0 || static_cast<std::size_t>(count) < buffer.len) break;
+  }
+  socket->reading = false;
+  if (socket->receive && !socket->closing) {
+    if (int error = post_read(socket)) {
+      Buffer empty{};
+      socket->receive(socket, error, &empty);
+    }
+  }
+}
+
+unsigned gather(WSABUF *output, const Buffer *buffers, unsigned count) {
+  std::size_t left = INT_MAX;
+  unsigned n = 0;
+  for (; n < count && left; ++n) {
+    const auto bytes = std::min(left, buffers[n].len);
+    output[n] = {static_cast<ULONG>(bytes), buffers[n].base};
+    left -= bytes;
+  }
+  return n;
+}
+
+int post_write(Socket *socket, Write *op) {
+  WSABUF slices[3];
+  const auto count = gather(slices, op->buffers.data(), op->count);
+  op->output = {};
+  int status = WSASend(socket->fd, slices, count, nullptr, 0, &op->output, nullptr);
+  return submitted(socket, status == 0);
+}
+
+void complete_write(Socket *socket, int status, DWORD bytes) {
+  auto *op = socket->write;
+  if (!status && consume(op, bytes) == again) {
+    status = bytes ? post_write(socket, op) : -WSAECONNRESET;
+    if (!status) return;
+  }
+  socket->write = nullptr;
+  op->callback(op, status);
+}
+
+int completion_error(Socket *socket, const OVERLAPPED_ENTRY &entry) {
+  if (socket->closing) return -WSA_OPERATION_ABORTED;
+  if (!entry.Internal) return 0;
+  DWORD transferred{}, flags{};
+  if (WSAGetOverlappedResult(socket->fd, entry.lpOverlapped, &transferred, FALSE, &flags)) return 0;
+  return socket_error();
+}
+} // namespace
+
+void poll(Loop *loop, int timeout) {
+  OVERLAPPED_ENTRY entries[128];
+  ULONG count{};
+  const auto ok = GetQueuedCompletionStatusEx(loop->port, entries, 128, &count,
+                                              static_cast<DWORD>(timeout), FALSE);
+  loop->clock = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+  if (!ok) return;
+  for (ULONG i = 0; i < count; ++i) {
+    const auto &entry = entries[i];
+    if (!entry.lpOverlapped) {
+      dispatch_posts(loop);
+      continue;
+    }
+    auto *socket = reinterpret_cast<Socket *>(entry.lpCompletionKey);
+    const int error = completion_error(socket, entry);
+    if (entry.lpOverlapped != &socket->input)
+      complete_write(socket, error, entry.dwNumberOfBytesTransferred);
+    else if (socket->listen)
+      complete_accept(socket, error);
+    else if (socket->connect)
+      complete_connect(socket, error);
+    else
+      complete_read(socket, error);
+    // The callback may both close the socket and destroy the request. Keep
+    // the socket alive through this callback and any queued cancellations.
+    if (--socket->outstanding == 0 && socket->closing) queue_close(socket);
+  }
+}
+
+int tcp_init_ex(Loop *loop, Socket *socket, int family) {
+  if (auto error = attach(loop, socket, create(family))) return error;
+  return tcp_init(loop, socket);
+}
+
+int tcp_bind(Socket *socket, const sockaddr *address, unsigned) {
+  if (address->sa_family == AF_INET6) {
+    int off = 0;
+    if (setsockopt(socket->fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char *>(&off),
+                   sizeof(off)))
+      return socket_error();
+  }
+  if (::bind(socket->fd, address, address_size(address))) return socket_error();
+  return 0;
+}
+
+int listen(Stream *server, int backlog, void (*callback)(Stream *, int)) {
+  if (::listen(server->fd, backlog)) return socket_error();
+  sockaddr_storage local{};
+  int size = sizeof(local);
+  if (auto error = tcp_getsockname(server, reinterpret_cast<sockaddr *>(&local), &size))
+    return error;
+  auto *state = new (std::nothrow) AcceptState;
+  if (!state) return -WSAENOBUFS;
+  server->accepting = state;
+  state->family = local.ss_family;
+  if (auto error = extension(server->fd, WSAID_ACCEPTEX, state->accept_ex)) return error;
+  server->listen = callback;
+  return post_accept(server);
+}
+
+int accept(Stream *server, Stream *peer) {
+  if (server->accepted == invalid) return again;
+  return attach(peer->loop, peer, std::exchange(server->accepted, invalid));
+}
+
+int tcp_connect(Connect *op, Socket *socket, const sockaddr *address,
+                void (*callback)(Connect *, int)) {
+  const auto family = address->sa_family;
+  if (auto error = attach(socket->loop, socket, create(family))) return error;
+  LPFN_CONNECTEX connect_ex{};
+  if (auto error = extension(socket->fd, WSAID_CONNECTEX, connect_ex)) return error;
+  sockaddr_storage local{};
+  local.ss_family = family;
+  if (::bind(socket->fd, reinterpret_cast<const sockaddr *>(&local), address_size(address)))
+    return socket_error();
+  const auto result =
+      connect_ex(socket->fd, address, address_size(address), nullptr, 0, nullptr, &socket->input);
+  if (int error = submitted(socket, result != FALSE)) return error;
+  socket->connect = op;
+  op->callback = callback;
+  return 0;
+}
+
+int read_start(Stream *socket, void (*allocate)(Handle *, std::size_t, Buffer *),
+               void (*receive)(Stream *, std::ptrdiff_t, const Buffer *)) {
+  if (!socket->reading) {
+    if (auto error = post_read(socket)) return error;
+  }
+  socket->allocate = allocate;
+  socket->receive = receive;
+  return 0;
+}
+
+void read_stop(Stream *socket) { socket->receive = nullptr; }
+
+int try_write(Stream *socket, const Buffer *buffers, unsigned count) {
+  if (count > 16) return -WSAEINVAL;
+  WSABUF slices[16];
+  const auto n = gather(slices, buffers, count);
+  DWORD bytes{};
+  if (WSASend(socket->fd, slices, n, &bytes, 0, nullptr, nullptr)) return socket_error();
+  return static_cast<int>(bytes);
+}
+
+int write(Write *op, Stream *socket, const Buffer *buffers, unsigned count,
+          void (*callback)(Write *, int)) {
+  if (count > op->buffers.size()) return -WSAEINVAL;
+  op->count = count;
+  op->callback = callback;
+  std::copy_n(buffers, count, op->buffers.begin());
+  if (int error = post_write(socket, op)) return error;
+  socket->write = op;
+  return 0;
+}
+
+void shutdown_socket(Socket *socket) {
+  release(socket->fd);
+  release(socket->accepted);
+}
+
+void finish_socket(Socket *socket) {
+  auto *state = socket->accepting;
+  if (state && state->retry.loop) {
+    state->retry.data = state;
+    close(&state->retry, [](Handle *timer) { delete static_cast<AcceptState *>(timer->data); });
+  } else
+    delete state;
+}
+} // namespace chtcp::detail::io

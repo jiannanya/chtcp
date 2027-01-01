@@ -2,8 +2,8 @@
 
 A C++20 TCP library with a shared event loop, coroutine tasks, owned receive
 buffers, deadlines, IPv4/IPv6 listeners, DNS and optional OpenSSL 3 TLS.
-Applications need no HTTP library. The default build requires CMake 3.25,
-a C++20 compiler and the libuv CMake package.
+The default build on Linux, macOS, FreeBSD and Windows requires CMake 3.25
+and a C++20 compiler. It has no HTTP or third-party event loop dependency.
 
 ## Build and install
 
@@ -16,13 +16,14 @@ cmake --install build --config Release --prefix /path/to/install
 
 ### Choose an event loop
 
-For a build without libuv on Linux or macOS, configure with
-`-DCHTCP_BACKEND=native`. This uses epoll on Linux and kqueue on macOS
-and FreeBSD. The native loop manages nonblocking sockets, timers and
-cross-thread notifications. Background workers handle DNS and blocking
-jobs. TLS remains optional on either backend. The default
-`-DCHTCP_BACKEND=libuv` keeps the existing behavior across platforms.
+The native backend uses epoll on Linux, kqueue on macOS and FreeBSD,
+and IOCP on Windows. It manages nonblocking sockets, timers and cross-thread
+notifications. Background workers handle DNS and blocking jobs.
+
+Use `-DCHTCP_BACKEND=libuv` for the compatibility backend with the libuv
+CMake package. It is the default on platforms without a native backend.
 Use separate build and install directories for different backends.
+TLS is optional with either backend.
 
 ### Use the installed library
 

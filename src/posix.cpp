@@ -121,22 +121,9 @@ void readable(Socket *socket) {
   }
 }
 
-// Retain only the unsent slices. The write awaiter owns the payloads.
 int advance(Socket *socket, Write *write) {
-  int sent = try_write(socket, write->buffers.data(), write->count);
-  if (sent < 0) return sent;
-  unsigned consumed = 0;
-  while (consumed < write->count &&
-         static_cast<std::size_t>(sent) >= write->buffers[consumed].len) {
-    sent -= static_cast<int>(write->buffers[consumed++].len);
-  }
-  if (consumed == write->count) return 0;
-  auto &first = write->buffers[consumed];
-  first.base += sent;
-  first.len -= sent;
-  write->count -= consumed;
-  for (unsigned i = 0; i < write->count; ++i) write->buffers[i] = write->buffers[consumed + i];
-  return again;
+  const int sent = try_write(socket, write->buffers.data(), write->count);
+  return sent < 0 ? sent : consume(write, sent);
 }
 
 void writable(Socket *socket) {

@@ -83,6 +83,9 @@ struct Connect {
 };
 
 struct Write {
+#ifdef _WIN32
+  OVERLAPPED output{};
+#endif
   void *data{};
   void (*callback)(Write *, int){};
   std::array<Buffer, 3> buffers;
@@ -98,7 +101,11 @@ struct Socket : Handle {
   void (*receive)(Stream *, std::ptrdiff_t, const Buffer *){};
   void (*listen)(Stream *, int){};
 #ifdef _WIN32
-  struct Operation *reading{};
+  // A socket is a listener, a connecting client or a connected stream.
+  // These three roles never need concurrent input operations.
+  OVERLAPPED input{};
+  struct AcceptState *accepting{};
+  bool reading{};
   unsigned outstanding{};
 #else
   unsigned watching{};
