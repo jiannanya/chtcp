@@ -366,10 +366,17 @@ WriteProbe Transport<P>::probe_tcp_write(Connection &connection, std::string_vie
     return WriteProbe::complete;
   }
   const auto size = data.size() + tail.size() + suffix.size();
-  if (connection.immediate_writes_ >= write_budget ||
-      (size > WriteAwaiter::chunk_threshold &&
-       (size > WriteAwaiter::probe_limit || !connection.sole_socket())))
-    return WriteProbe::deferred;
+  if (connection.immediate_writes_ >= write_budget) return WriteProbe::deferred;
+  if (size > WriteAwaiter::chunk_threshold) {
+    if (size > WriteAwaiter::probe_limit) return WriteProbe::deferred;
+    // On shared loops, try one bounded header + payload after a yield. A
+    // successful send releases the payload before processing the next socket.
+    // Keep bulk streams and consecutive large writes on the queued path.
+    if (!connection.sole_socket() &&
+        (connection.immediate_writes_ != 0 || tail.empty() || !suffix.empty() ||
+         data.size() > 512 || tail.size() > 64 * 1024))
+      return WriteProbe::deferred;
+  }
   io::Buffer buffers[3];
   auto count = write_buffers(buffers, data, tail, 0);
   if (!suffix.empty()) buffers[count++] = write_buffer(suffix);
@@ -632,7 +639,8 @@ inline void release_idle_tls(SSL *ssl) {
   for (auto *bio : {SSL_get_rbio(ssl), SSL_get_wbio(ssl)}) {
     if (!bio || BIO_method_type(bio) != BIO_TYPE_MEM) continue;
     auto *storage = LastBio::drained(bio);
-    if (!storage || storage->max < tls_record_size) continue;
+    // A certificate flight can leave several KiB even for a tiny request.
+    if (!storage || storage->max < 1024) continue;
     ERR_set_mark();
     if (auto *empty = BUF_MEM_new()) {
       if (BIO_set_mem_buf(bio, empty, BIO_CLOSE) <= 0) BUF_MEM_free(empty);
@@ -1034,13 +1042,19 @@ auto Transport<P>::Connection::flush_tls(std::chrono::milliseconds timeout, bool
 template <class P>
 auto Transport<P>::Connection::handshake(std::chrono::milliseconds timeout) -> Task<ErrorInfo> {
   if (!ssl_) co_return ErrorInfo{Error::tls_configuration, "TLS is not initialized"};
+  // Concurrent handshakes can otherwise hold two record buffers per socket
+  // while waiting for the peer. Restore the caller's mode before suspending
+  // so active streams can keep reusing their buffers.
+  const bool release = !sole_socket() && !(SSL_get_mode(ssl_) & SSL_MODE_RELEASE_BUFFERS);
   for (;;) {
+    if (release) SSL_set_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
     const int status = SSL_do_handshake(ssl_);
     const int ssl_error = status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
     const auto tls_code = ssl_error != SSL_ERROR_NONE && ssl_error != SSL_ERROR_WANT_READ &&
                                   ssl_error != SSL_ERROR_WANT_WRITE
                               ? ERR_get_error()
                               : 0;
+    if (release) SSL_clear_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
     if (auto flushed = co_await flush_tls(timeout)) co_return flushed;
     if (status == 1) co_return ErrorInfo{};
     if (ssl_error == SSL_ERROR_WANT_WRITE) continue;

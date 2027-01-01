@@ -67,7 +67,7 @@ std::shared_ptr<Runtime> Runtime::create() {
               return;
             }
             loop->release_on_exit_ = true;
-            loop->stopping_ = true;
+            loop->state_ = State::stopping;
             io::close(io::handle(&loop->async_), nullptr);
           }};
 }
@@ -88,10 +88,13 @@ Runtime::Runtime() {
     thread_ = std::thread([this] {
       active_runtime = this;
       io::run(&loop_, io::run_default);
+      // A callback may request shutdown. Finish polling pending timers,
+      // socket cancellations and close callbacks before releasing the poller.
+      io::loop_close(&loop_);
       active_runtime = nullptr;
       if (release_on_exit_) {
         thread_.detach();
-        io::loop_close(&loop_);
+        state_ = State::stopped;
         delete this;
       }
     });
@@ -107,7 +110,7 @@ void Runtime::post_remote(std::function<void()> callback) {
   if (!callback) return;
   {
     std::lock_guard lock(queue_mutex_);
-    if (stopping_) return;
+    if (state_ != State::running) return;
     queue_.push_back(std::move(callback));
     // Only the first producer since the last batch swap needs to wake
     // the loop. All later posts travel with that batch.
@@ -141,19 +144,25 @@ void Runtime::drain() {
 }
 
 void Runtime::stop() {
-  if (stopping_.exchange(true)) {
-    if (thread_.joinable() && !on_loop_thread()) thread_.join();
-    return;
+  auto state = State::running;
+  if (state_.compare_exchange_strong(state, State::stopping)) {
+    {
+      std::lock_guard lock(queue_mutex_);
+      queue_.push_back([this] { io::close(io::handle(&async_), nullptr); });
+    }
+    io::async_send(&async_);
   }
-  {
-    std::lock_guard lock(queue_mutex_);
-    queue_.push_back([this] {
-      if (!io::is_closing(io::handle(&async_))) io::close(io::handle(&async_), nullptr);
-    });
+  if (on_loop_thread()) return;
+  // Only one caller may join a std::thread. Other owners still need the
+  // guarantee that all callbacks have finished when stop() returns.
+  state = State::stopping;
+  if (state_.compare_exchange_strong(state, State::joining)) {
+    thread_.join();
+    state_ = State::stopped;
+    state_.notify_all();
+  } else if (state == State::joining) {
+    state_.wait(State::joining);
   }
-  io::async_send(&async_);
-  if (thread_.joinable() && !on_loop_thread()) thread_.join();
-  io::loop_close(&loop_);
 }
 
 bool Runtime::on_loop_thread() const noexcept { return active_runtime == this; }

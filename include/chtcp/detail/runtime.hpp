@@ -50,7 +50,8 @@ private:
   // Loop-thread-only scratch for the batch currently being drained.
   std::vector<std::function<void()>> drain_scratch_;
   std::thread thread_;
-  std::atomic_bool stopping_{false};
+  enum class State : std::uint8_t { running, stopping, joining, stopped };
+  std::atomic<State> state_{State::running};
   bool release_on_exit_{false};
 
   // Only the loop thread touches this count, including during startup

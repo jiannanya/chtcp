@@ -1,4 +1,5 @@
 #include <chtcp/chtcp.hpp>
+#include <chtcp/detail/runtime.hpp>
 #ifdef CHTCP_HAS_TLS
 #include <openssl/ssl.h>
 #include <openssl/rsa.h>
@@ -325,6 +326,35 @@ static void concurrent_submissions() {
           "a discarded task still owns its pending timer");
 }
 
+static void shutdown_from_callback() {
+  namespace io = chtcp::detail::io;
+  for (unsigned round = 0; round < 8; ++round) {
+    auto runtime = chtcp::detail::Runtime::create();
+    std::promise<void> requested;
+    auto ready = requested.get_future();
+    std::atomic_bool closed{false};
+    io::Timer timer{};
+    runtime->post([&] {
+      io::timer_init(runtime->loop(), &timer);
+      timer.data = &closed;
+      io::timer_start(&timer, [](io::Timer *pending) {
+        io::close(io::handle(pending), [](io::Handle *handle) {
+          *static_cast<std::atomic_bool *>(handle->data) = true;
+        });
+      }, 5, 0);
+      runtime->stop();
+      requested.set_value();
+    });
+    ready.get();
+    auto other = std::async(std::launch::async, [&] {
+      runtime->stop();
+      return closed.load();
+    });
+    runtime->stop();
+    require(closed && other.get(), "all stop callers must wait for the last close callback");
+  }
+}
+
 static void blocked_write_timeout() {
   auto pair = make_pair();
   auto error = pair.client.write(std::string(16 * 1024 * 1024, 'p'), 60ms).get();
@@ -347,6 +377,7 @@ int main() try {
   deadline_mix();
   overlapping_deadlines();
   concurrent_submissions();
+  shutdown_from_callback();
   blocked_write_timeout();
   timeouts_and_close();
   cancel_immediate_writes();
