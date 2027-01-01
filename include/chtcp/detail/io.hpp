@@ -120,6 +120,7 @@ struct Socket : Handle {
   OVERLAPPED input{};
   bool reading{};
   std::uint8_t read_slot{}; // one-based, zero selects a readiness notification
+  bool short_write{};
   unsigned outstanding{};
 #else
   Socket *next_ready{};

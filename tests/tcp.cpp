@@ -97,6 +97,9 @@ static void retained_chunks() {
     chunks.push_back(std::move(*chunk));
   }
   for (auto size : {511, 512, 1, 513, 1, 128 * 1024 + 7, 1}) {
+    require(!pair.server.write("?").get(), "request a reply");
+    auto request = pair.client.read(3s).get();
+    require(request && request->view() == "?", "receive request before reply");
     std::string body(size, '\0');
     for (int i = 0; i < size; ++i) body[i] = static_cast<char>(i * 17 + size);
     auto receiving = receive(pair.server, body.size());
@@ -124,6 +127,7 @@ static void timeouts_and_close() {
       require(!p.client.write("x").get(), "prime short read");
       auto first = p.server.read(2s).get();
       require(first && first->view() == "x", "arm the next read after a short message");
+      require(!p.server.write("ack").get(), "send before cancelling a reply");
     }
     auto reading = p.server.read(2s);
     p.server.close();

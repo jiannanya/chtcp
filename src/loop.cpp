@@ -356,6 +356,7 @@ int tcp_init(Loop *loop, Socket *socket) {
   socket->kind = Kind::socket;
 #ifdef _WIN32
   socket->read_slot = 0;
+  socket->short_write = false;
 #endif
   ++loop->handles;
   return 0;

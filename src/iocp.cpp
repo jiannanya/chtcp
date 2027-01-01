@@ -133,8 +133,8 @@ void complete_connect(Socket *socket, int status) {
 
 // Let IOCP deliver short messages directly, avoiding a second recv. Bound
 // all outstanding payload buffers to 64 KiB across the entire process.
-// A stream keeps its slot across short messages, returns it on a full read
-// and uses zero-byte readiness notifications for bulk I/O or a full pool.
+// Only a short send predicts a short reply. Consecutive reads of a stream
+// use the large receive path even if the peer produces tiny writes.
 constexpr unsigned small_size = 512;
 constexpr unsigned groups = 2;
 alignas(4096) char small_reads[groups * 64][small_size];
@@ -161,6 +161,13 @@ void return_slot(Socket *socket) {
 }
 
 int post_read(Socket *socket) {
+  // Change the slot only between submissions. A simultaneous send can
+  // update the prediction but cannot invalidate a pending receive.
+  if (std::exchange(socket->short_write, false)) {
+    if (!socket->read_slot) socket->read_slot = claim_slot();
+  } else {
+    return_slot(socket);
+  }
   socket->input = {};
   WSABUF buffer{};
   if (socket->read_slot) buffer = {small_size, small_reads[socket->read_slot - 1]};
@@ -198,8 +205,6 @@ void complete_read(Socket *socket, int status, DWORD bytes) {
       socket->allocate(socket, 0, &buffer);
       if (buffer.base) {
         count = recv(socket->fd, buffer.base, static_cast<int>(buffer.len), 0);
-        if (i == 0 && count > 0 && count < static_cast<int>(small_size))
-          socket->read_slot = claim_slot();
         if (count == 0)
           count = eof;
         else if (count == SOCKET_ERROR) {
@@ -387,12 +392,14 @@ int try_write(Stream *socket, const Buffer *buffers, unsigned count) {
   if (count == 1) {
     const auto size = std::min<std::size_t>(buffers[0].len, INT_MAX);
     const int sent = send(socket->fd, buffers[0].base, static_cast<int>(size), 0);
+    socket->short_write = sent > 0 && size < small_size;
     return sent == SOCKET_ERROR ? socket_error() : sent;
   }
   WSABUF slices[16];
   const auto n = gather(slices, buffers, count);
   DWORD bytes{};
   if (WSASend(socket->fd, slices, n, &bytes, 0, nullptr, nullptr)) return socket_error();
+  socket->short_write = bytes > 0 && bytes < small_size;
   return static_cast<int>(bytes);
 }
 
@@ -403,6 +410,7 @@ int write(Write *op, Stream *socket, const Buffer *buffers, unsigned count,
   op->callback = callback;
   std::copy_n(buffers, count, op->buffers.begin());
   if (int error = post_write(socket, op)) return error;
+  socket->short_write = false;
   socket->write = op;
   return 0;
 }
