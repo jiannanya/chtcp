@@ -17,6 +17,11 @@ namespace {
 constexpr unsigned input = 1;
 constexpr unsigned output = 2;
 
+std::uint64_t poll_time() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 #ifndef __linux__
 int configure(int fd) {
   if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return -errno;
@@ -216,9 +221,7 @@ void poll(Loop *loop, int timeout) {
   timespec delay{timeout / 1000, (timeout % 1000) * 1000000L};
   const int count = kevent(loop->poller, nullptr, 0, events, 128, timeout < 0 ? nullptr : &delay);
 #endif
-  loop->clock = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
+  loop->clock = poll_time();
   for (int i = 0; i < count; ++i) {
 #ifdef __linux__
     auto *socket = static_cast<Socket *>(events[i].data.ptr);
@@ -244,7 +247,23 @@ void poll(Loop *loop, int timeout) {
     if (ready_to_write && !socket->closing && (socket->watching & output)) writable(socket);
     if (ready_to_read && !socket->closing && (socket->watching & input)) readable(socket);
   }
+  if (!loop->ready) return;
+#ifdef __APPLE__
+  // A single stream of small writes can keep completing synchronously.
+  // Avoid an empty kevent between each completion, but poll again on a
+  // change of writer, a close, a due timer or the next millisecond tick.
+  for (unsigned i = 0; i < 16; ++i) {
+    auto *writer = loop->ready;
+    const bool single = writer == loop->last_ready;
+    complete_writes(loop);
+    if (!single || loop->ready != writer || loop->last_ready != writer || loop->closing ||
+        (!loop->timers.empty() && loop->timers.front()->deadline <= loop->clock) ||
+        poll_time() != loop->clock)
+      break;
+  }
+#else
   complete_writes(loop);
+#endif
 }
 
 int tcp_init_ex(Loop *loop, Socket *socket, int family) {
