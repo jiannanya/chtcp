@@ -150,12 +150,52 @@ static void tls_exchange() {
 }
 #endif
 
+static void deadline_mix() {
+  Context ctx;
+  auto peers = std::make_shared<std::vector<TcpStream>>();
+  auto done = std::make_shared<std::promise<void>>();
+  auto listener = ctx.listen("127.0.0.1", 0, [done, peers](TcpStream peer) {
+    peers->push_back(std::move(peer));
+    if (peers->size() == 48) done->set_value();
+  });
+  require(listener.has_value(), "listen for deadline test");
+  std::vector<TcpStream> clients;
+  for (int n = 0; n < 48; ++n)
+    clients.push_back(ctx.connect("127.0.0.1", listener->port()).get().value());
+  require(done->get_future().wait_for(5s) == std::future_status::ready, "all peers accepted");
+  listener->close();
+  std::vector<Task<Result<ReadChunk>>> reads;
+  for (int n = 0; n < 48; ++n)
+    reads.emplace_back(clients[n].read(n % 3 ? 5s : 200ms + 1ms * ((n * 13) % 31)));
+  for (int n = 47; n >= 0; --n) {
+    if (n % 3 == 1) clients[n].close();
+    if (n % 3 == 2) require(!(*peers)[n].write("a").get(), "peer send");
+  }
+  for (int n = 0; n < 48; ++n) {
+    auto result = reads[n].get();
+    if (n % 3 == 2)
+      require(result && result->view() == "a", "read before deadline");
+    else
+      require(!result && result.error().code == (n % 3 ? Error::cancelled : Error::timeout),
+              "cancel or expire exactly once");
+  }
+}
+
+static void blocked_write_timeout() {
+  auto pair = make_pair();
+  auto error = pair.client.write(std::string(16 * 1024 * 1024, 'p'), 60ms).get();
+  require(error.code == Error::timeout, "write deadline");
+  require(!pair.client.open(), "timed-out writer must close");
+}
+
 int main() try {
 #ifdef CHTCP_HAS_TLS
   tls_exchange();
 #endif
   exchange();
   many_clients();
+  deadline_mix();
+  blocked_write_timeout();
   timeouts_and_close();
   std::cout << "TCP loopback tests passed\n";
 } catch (const std::exception &error) {

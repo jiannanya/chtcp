@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
-project(chtcp VERSION 0.1.0 LANGUAGES CXX)
+# The vcpkg toolchain resolves manifest features during project().
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CHTCP_BACKEND STREQUAL "native"
+   AND NOT DEFINED VCPKG_MANIFEST_NO_DEFAULT_FEATURES)
+  set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+endif()
+project(chtcp VERSION 0.2.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -8,7 +13,8 @@ option(CHTCP_BUILD_TESTS "Build transport tests" ${PROJECT_IS_TOP_LEVEL})
 option(CHTCP_BUILD_EXAMPLES "Build TCP examples" ${PROJECT_IS_TOP_LEVEL})
 option(CHTCP_ENABLE_TLS "Enable TLS through OpenSSL" OFF)
 find_package(Threads REQUIRED)
-find_package(libuv CONFIG REQUIRED)
+set(CHTCP_BACKEND "libuv" CACHE STRING "Event backend (libuv or native)")
+set_property(CACHE CHTCP_BACKEND PROPERTY STRINGS libuv native)
 
 add_library(chtcp STATIC src/runtime.cpp src/tcp.cpp)
 add_library(chtcp::chtcp ALIAS chtcp)
@@ -16,8 +22,22 @@ target_compile_features(chtcp PUBLIC cxx_std_20)
 target_include_directories(chtcp PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(chtcp PUBLIC Threads::Threads
-  $<IF:$<TARGET_EXISTS:libuv::uv_a>,libuv::uv_a,libuv::uv>)
+target_link_libraries(chtcp PUBLIC Threads::Threads)
+if(CHTCP_BACKEND STREQUAL "libuv")
+  find_package(libuv CONFIG REQUIRED)
+  target_link_libraries(chtcp PUBLIC
+    $<IF:$<TARGET_EXISTS:libuv::uv_a>,libuv::uv_a,libuv::uv>)
+elseif(CHTCP_BACKEND STREQUAL "native")
+  target_compile_definitions(chtcp PUBLIC CHTCP_NATIVE=1)
+  target_sources(chtcp PRIVATE src/loop.cpp)
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|FreeBSD)$")
+    target_sources(chtcp PRIVATE src/posix.cpp)
+  else()
+    message(FATAL_ERROR "Native backend unsupported on this platform. Use CHTCP_BACKEND=libuv")
+  endif()
+else()
+  message(FATAL_ERROR "CHTCP_BACKEND must be libuv or native")
+endif()
 if(CHTCP_ENABLE_TLS)
   find_package(OpenSSL 3 REQUIRED)
   target_link_libraries(chtcp PUBLIC OpenSSL::SSL)

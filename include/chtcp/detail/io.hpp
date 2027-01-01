@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef CHTCP_NATIVE
+#include <chtcp/detail/native.hpp>
+#else
+
 // Only this backend binding depends on the event library. All names below
 // are private to the implementation and resolved at compile time.
 #include <uv.h>
@@ -29,7 +33,9 @@ inline constexpr auto not_supported = UV_ENOSYS;
 inline constexpr auto accept = &uv_accept;
 inline constexpr auto async_init = &uv_async_init;
 inline constexpr auto async_send = &uv_async_send;
-inline constexpr auto cancel = &uv_cancel;
+inline void cancel(Lookup *request) { uv_cancel(reinterpret_cast<Request *>(request)); }
+template <class T> inline Handle *handle(T *value) { return reinterpret_cast<Handle *>(value); }
+inline Stream *stream(Socket *value) { return reinterpret_cast<Stream *>(value); }
 inline constexpr auto close = &uv_close;
 inline constexpr auto descriptor = &uv_fileno;
 inline constexpr auto free_addresses = &uv_freeaddrinfo;
@@ -41,6 +47,7 @@ inline constexpr auto is_closing = &uv_is_closing;
 inline constexpr auto listen = &uv_listen;
 inline constexpr auto loop_close = &uv_loop_close;
 inline constexpr auto loop_init = &uv_loop_init;
+inline constexpr auto resolve_message = &uv_strerror;
 inline constexpr auto message = &uv_strerror;
 inline constexpr auto now = &uv_now;
 inline constexpr auto parse_ip = &uv_inet_pton;
@@ -66,3 +73,4 @@ inline constexpr auto try_write = &uv_try_write;
 inline constexpr auto write = &uv_write;
 
 } // namespace chtcp::detail::io
+#endif

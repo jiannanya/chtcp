@@ -220,7 +220,7 @@ template <class Policy> struct Transport {
     void finish_read(Result<ReadChunk> result);
 
     static void allocate(io::Handle *, std::size_t, io::Buffer *);
-    static void read_callback(io::Stream *, ssize_t, const io::Buffer *);
+    static void read_callback(io::Stream *, std::ptrdiff_t, const io::Buffer *);
     static void write_callback(io::Write *, int);
     static void close_callback(io::Handle *);
     static void read_timeout(io::Timer *);

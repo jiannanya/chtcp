@@ -14,6 +14,18 @@ ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix /path/to/install
 ```
 
+### Choose an event loop
+
+For a build without libuv on Linux or macOS, configure with
+`-DCHTCP_BACKEND=native`. This uses epoll on Linux and kqueue on macOS
+and FreeBSD. The native loop manages nonblocking sockets, timers and
+cross-thread notifications. Background workers handle DNS and blocking
+jobs. TLS remains optional on either backend. The default
+`-DCHTCP_BACKEND=libuv` keeps the existing behavior across platforms.
+Use separate build and install directories for different backends.
+
+### Use the installed library
+
 Configure a consuming project with the install prefix on `CMAKE_PREFIX_PATH`.
 
 ```cmake

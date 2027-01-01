@@ -117,7 +117,7 @@ struct SleepAwaiter {
           &state->timer,
           [](io::Timer *timer) {
             io::timer_stop(timer);
-            io::close(reinterpret_cast<io::Handle *>(timer), [](io::Handle *handle) {
+            io::close(io::handle(timer), [](io::Handle *handle) {
               auto *state = static_cast<SleepState *>(handle->data);
               auto self = state->self_keep;
               state->self_keep.reset();

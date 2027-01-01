@@ -47,8 +47,8 @@ template <class P> bool Transport<P>::Connection::PendingRead::start() {
   // stores the connection, and completion unlinks the awaiter before resuming.
   connection->pending_read_ = this;
   io::timer_start(&connection->read_timer_, &Connection::read_timeout, timeout_ms(timeout), 0);
-  const int status = io::read_start(reinterpret_cast<io::Stream *>(&connection->tcp_),
-                                    &Connection::allocate, &Connection::read_callback);
+  const int status = io::read_start(io::stream(&connection->tcp_), &Connection::allocate,
+                                    &Connection::read_callback);
   if (status != 0) {
     connection->pending_read_ = nullptr;
     io::timer_stop(&connection->read_timer_);
@@ -225,10 +225,10 @@ template <class P> struct Transport<P>::ConnectAwaiter {
             return;
           }
           if (resolve_status != 0 || !addresses) {
-            connection->finish_connect(
-                ErrorInfo{Error::resolve,
-                          "Unable to resolve " + pending->host + ": " + io_message(resolve_status),
-                          resolve_status});
+            connection->finish_connect(ErrorInfo{Error::resolve,
+                                                 "Unable to resolve " + pending->host + ": " +
+                                                     io::resolve_message(resolve_status),
+                                                 resolve_status});
             pending->self_keep.reset();
             return;
           }
@@ -325,7 +325,7 @@ auto Transport<P>::Connection::accept(std::shared_ptr<Runtime> runtime, io::Stre
     connection->close_on_loop();
     return {};
   }
-  if (io::accept(listener, reinterpret_cast<io::Stream *>(&connection->tcp_)) != 0) {
+  if (io::accept(listener, io::stream(&connection->tcp_)) != 0) {
     connection->close_on_loop();
     return {};
   }
@@ -353,8 +353,7 @@ template <class P>
 WriteProbe Transport<P>::try_buffers(Connection &connection, io::Buffer *buffers, unsigned count,
                                      std::size_t size, unsigned cost, std::size_t &offset,
                                      WriteStatus &error) {
-  const int status =
-      io::try_write(reinterpret_cast<io::Stream *>(&connection.tcp_), buffers, count);
+  const int status = io::try_write(io::stream(&connection.tcp_), buffers, count);
   if (status >= 0) {
     offset = static_cast<std::size_t>(status);
     connection.immediate_writes_ += cost;
@@ -448,8 +447,8 @@ template <class P> bool Transport<P>::WriteAwaiter::start(io::Write *submission)
 
   const unsigned count = framing.gather(buffers, data, tail, offset);
   io::timer_start(&connection->write_timer_, &Connection::write_timeout, timeout_ms(timeout), 0);
-  const int status = io::write(submission, reinterpret_cast<io::Stream *>(&connection->tcp_),
-                               buffers, count, &Connection::write_callback);
+  const int status = io::write(submission, io::stream(&connection->tcp_), buffers, count,
+                               &Connection::write_callback);
   if (status == 0) return true;
   connection->pending_write_ = nullptr;
   io::timer_stop(&connection->write_timer_);
@@ -474,7 +473,7 @@ void Transport<P>::Connection::allocate(io::Handle *handle, std::size_t suggeste
 }
 
 template <class P>
-void Transport<P>::Connection::read_callback(io::Stream *stream, ssize_t count,
+void Transport<P>::Connection::read_callback(io::Stream *stream, std::ptrdiff_t count,
                                              const io::Buffer *buffer) {
   auto *connection = static_cast<Connection *>(stream->data);
   ReadChunk::Storage block(buffer->base);
@@ -538,7 +537,7 @@ template <class P> void Transport<P>::Connection::finish_read(Result<ReadChunk> 
   if (cleanup_scheduled_) cancel_idle_cleanup();
   io::timer_stop(&read_timer_);
   // start() unlinks the pending read if io::read_start fails.
-  io::read_stop(reinterpret_cast<io::Stream *>(&tcp_));
+  io::read_stop(io::stream(&tcp_));
   // await_resume moves the result before this callback returns.
   pending->completion = &result;
   pending->continuation.resume();
@@ -557,7 +556,7 @@ template <class P> void Transport<P>::Connection::read_timeout(io::Timer *timer)
   auto *connection = static_cast<Connection *>(timer->data);
   if (connection->pending_connect_) {
     auto pending = connection->pending_connect_;
-    if (pending->lookup) io::cancel(reinterpret_cast<io::Request *>(&pending->lookup->request));
+    if (pending->lookup) io::cancel(&pending->lookup->request);
     connection->finish_connect(
         ErrorInfo{Error::timeout, "Connection attempt timed out", io::timed_out});
   } else {
@@ -1091,10 +1090,10 @@ template <class P> void Transport<P>::Connection::close_on_loop() {
   };
   if (tcp_initialized_) {
     runtime_->untrack_socket();
-    close_handle(reinterpret_cast<io::Handle *>(&tcp_));
+    close_handle(io::handle(&tcp_));
   }
-  if (read_timer_initialized_) close_handle(reinterpret_cast<io::Handle *>(&read_timer_));
-  if (write_timer_initialized_) close_handle(reinterpret_cast<io::Handle *>(&write_timer_));
+  if (read_timer_initialized_) close_handle(io::handle(&read_timer_));
+  if (write_timer_initialized_) close_handle(io::handle(&write_timer_));
   if (closing_handles_ == 0) self_keep_.reset();
 }
 
@@ -1158,7 +1157,7 @@ auto Transport<P>::Listener::create(std::shared_ptr<Runtime> runtime, std::strin
     listener->tcp_.data = listener.get();
     if (reuse_address) {
       io::Descriptor descriptor{};
-      status = io::descriptor(reinterpret_cast<const io::Handle *>(&listener->tcp_), &descriptor);
+      status = io::descriptor(io::handle(&listener->tcp_), &descriptor);
       if (status == 0) {
         const int enabled = 1;
 #ifdef _WIN32
@@ -1176,8 +1175,7 @@ auto Transport<P>::Listener::create(std::shared_ptr<Runtime> runtime, std::strin
       status = io::tcp_bind(&listener->tcp_, reinterpret_cast<const sockaddr *>(&address), 0);
     if (status == 0) {
       listener->callback_ = std::move(callback);
-      status = io::listen(reinterpret_cast<io::Stream *>(&listener->tcp_), backlog,
-                          &Listener::connection_callback);
+      status = io::listen(io::stream(&listener->tcp_), backlog, &Listener::connection_callback);
     }
     if (status == 0) {
       sockaddr_storage bound{};
@@ -1213,7 +1211,7 @@ template <class P> void Transport<P>::Listener::close() {
   runtime_->post([self] {
     if (!self->initialized_ || self->closing_) return;
     self->closing_ = true;
-    io::close(reinterpret_cast<io::Handle *>(&self->tcp_), &Listener::close_callback);
+    io::close(io::handle(&self->tcp_), &Listener::close_callback);
   });
 }
 

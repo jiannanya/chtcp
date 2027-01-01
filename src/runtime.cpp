@@ -68,7 +68,7 @@ std::shared_ptr<Runtime> Runtime::create() {
             }
             loop->release_on_exit_ = true;
             loop->stopping_ = true;
-            io::close(reinterpret_cast<io::Handle *>(&loop->async_), nullptr);
+            io::close(io::handle(&loop->async_), nullptr);
           }};
 }
 
@@ -142,8 +142,7 @@ void Runtime::stop() {
   {
     std::lock_guard lock(queue_mutex_);
     queue_.push_back([this] {
-      if (!io::is_closing(reinterpret_cast<io::Handle *>(&async_)))
-        io::close(reinterpret_cast<io::Handle *>(&async_), nullptr);
+      if (!io::is_closing(io::handle(&async_))) io::close(io::handle(&async_), nullptr);
     });
   }
   io::async_send(&async_);
