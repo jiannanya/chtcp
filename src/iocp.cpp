@@ -145,7 +145,7 @@ void complete_read(Socket *socket, int status) {
     Buffer buffer{};
     int count = status;
     if (!status) {
-      socket->allocate(socket, 65536, &buffer);
+      socket->allocate(socket, 0, &buffer);
       if (buffer.base) {
         count = recv(socket->fd, buffer.base, static_cast<int>(buffer.len), 0);
         if (count == 0)
@@ -158,7 +158,7 @@ void complete_read(Socket *socket, int status) {
         count = -WSAENOBUFS;
     }
     socket->receive(socket, count, &buffer);
-    if (count <= 0 || static_cast<std::size_t>(count) < buffer.len) break;
+    if (count < static_cast<int>(read_block_size)) break;
   }
   socket->reading = false;
   if (socket->receive && !socket->closing) {
@@ -308,6 +308,11 @@ int tcp_connect(Connect *op, Socket *socket, const sockaddr *address,
   socket->connect = op;
   op->callback = callback;
   return 0;
+}
+
+std::size_t queued_bytes(Stream *socket) {
+  u_long count{};
+  return ioctlsocket(socket->fd, FIONREAD, &count) == 0 ? count : 0;
 }
 
 int read_start(Stream *socket, void (*allocate)(Handle *, std::size_t, Buffer *),

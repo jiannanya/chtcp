@@ -48,6 +48,7 @@ constexpr int timed_out = -ETIMEDOUT;
 constexpr int eof = -4095;
 constexpr int not_supported = -4094;
 constexpr int run_default = 0;
+inline constexpr std::size_t read_block_size = 32 * 1024;
 
 struct Buffer {
   char *base;
@@ -220,6 +221,7 @@ int descriptor(const Handle *, Descriptor *);
 int send_buffer_size(Handle *, int *);
 int recv_buffer_size(Handle *, int *);
 
+std::size_t queued_bytes(Stream *);
 int read_start(Stream *, void (*)(Handle *, std::size_t, Buffer *),
                void (*)(Stream *, std::ptrdiff_t, const Buffer *));
 void read_stop(Stream *);

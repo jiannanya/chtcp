@@ -3,6 +3,7 @@
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/uio.h>
 #include <utility>
 #ifdef __linux__
@@ -112,7 +113,7 @@ void accept_ready(Server *server) {
   }
 }
 
-void readable(Socket *socket) {
+void readable(Socket *socket, std::size_t available) {
   if (socket->kind == Kind::listener) {
     accept_ready(static_cast<Server *>(socket));
     return;
@@ -128,7 +129,7 @@ void readable(Socket *socket) {
   // keep other peers and timers responsive.
   for (unsigned i = 0; i < 32; ++i) {
     Buffer buffer{};
-    socket->allocate(socket, 65536, &buffer);
+    socket->allocate(socket, available, &buffer);
     ssize_t count = -ENOMEM;
     if (buffer.base) {
       do {
@@ -140,9 +141,11 @@ void readable(Socket *socket) {
         count = errno == EAGAIN ? 0 : -errno;
     }
     socket->receive(socket, count, &buffer);
-    if (count <= 0 || static_cast<std::size_t>(count) < buffer.len || socket->closing ||
-        !socket->receive)
+    // Filling a right-sized allocation can exhaust a short readiness
+    // notification. Only a full transport block warrants another probe.
+    if (count < static_cast<ssize_t>(read_block_size) || socket->closing || !socket->receive)
       break;
+    available -= std::min(available, read_block_size);
   }
 }
 
@@ -252,6 +255,7 @@ void poll(Loop *loop, int timeout) {
       dispatch_posts(loop);
       continue;
     }
+    const std::size_t available = 0;
     const auto mask = events[i].events;
     const bool ready_to_read = mask & (EPOLLIN | EPOLLERR | EPOLLHUP);
     const bool ready_to_write = mask & (EPOLLOUT | EPOLLERR | EPOLLHUP);
@@ -261,11 +265,13 @@ void poll(Loop *loop, int timeout) {
       continue;
     }
     auto *socket = static_cast<Socket *>(events[i].udata);
+    const auto available = events[i].data > 0 ? static_cast<std::size_t>(events[i].data) : 0;
     const bool ready_to_read = events[i].filter == EVFILT_READ;
     const bool ready_to_write = events[i].filter == EVFILT_WRITE;
 #endif
     if (ready_to_write && !socket->closing && (socket->watching & output)) writable(socket);
-    if (ready_to_read && !socket->closing && (socket->watching & input)) readable(socket);
+    if (ready_to_read && !socket->closing && (socket->watching & input))
+      readable(socket, available);
   }
   if (!loop->ready) return;
 #ifdef __APPLE__
@@ -320,6 +326,11 @@ int tcp_connect(Connect *op, Socket *socket, const sockaddr *address,
   op->callback = callback;
   socket->connect = op;
   return 0;
+}
+
+std::size_t queued_bytes(Stream *socket) {
+  int count{};
+  return ioctl(socket->fd, FIONREAD, &count) == 0 && count > 0 ? count : 0;
 }
 
 int read_start(Stream *socket, void (*allocate)(Handle *, std::size_t, Buffer *),

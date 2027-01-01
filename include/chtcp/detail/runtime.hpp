@@ -13,7 +13,7 @@
 
 namespace chtcp::detail {
 
-inline constexpr std::size_t read_block_size = 32 * 1024;
+using io::read_block_size;
 inline constexpr std::size_t tls_record_size = 16 * 1024;
 
 class Runtime : public std::enable_shared_from_this<Runtime> {

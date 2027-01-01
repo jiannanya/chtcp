@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CHTCP_ENABLE_TLS)
   list(APPEND VCPKG_MANIFEST_FEATURES tls)
 endif()
-project(chtcp VERSION 0.3.1 LANGUAGES CXX)
+project(chtcp VERSION 0.3.2 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

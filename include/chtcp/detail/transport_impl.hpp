@@ -456,13 +456,22 @@ auto Transport<P>::Connection::raw_read(std::chrono::milliseconds timeout, bool 
 }
 
 template <class P>
-void Transport<P>::Connection::allocate(io::Handle *handle, std::size_t suggested,
+void Transport<P>::Connection::allocate(io::Handle *handle, std::size_t available,
                                         io::Buffer *buf) {
-  const auto size = std::clamp<std::size_t>(suggested, 16 * 1024, read_block_size);
   auto *pending = static_cast<Connection *>(handle->data)->pending_read_;
   buf->base = pending ? try_read_block(pending->short_lived) : nullptr;
-  if (!buf->base) buf->base = new (std::nothrow) char[size];
-  buf->len = buf->base ? static_cast<decltype(buf->len)>(size) : 0;
+  std::size_t size = read_block_size;
+  if (!buf->base) {
+    // A caller holding one chunk can keep the shared slot busy for all
+    // subsequent reads. Size those owned blocks to queued bytes. kqueue
+    // supplies the hint directly. Only query other sockets on this slow path.
+    if (pending && !pending->short_lived) {
+      if (!available) available = io::queued_bytes(static_cast<io::Stream *>(handle));
+      if (available) size = std::min(available, read_block_size);
+    }
+    buf->base = new (std::nothrow) char[size];
+  }
+  buf->len = buf->base ? size : 0;
 }
 
 template <class P>

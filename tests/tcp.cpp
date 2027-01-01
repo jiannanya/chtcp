@@ -78,6 +78,29 @@ static void exchange() {
   require(eof && eof->eof, "orderly EOF");
 }
 
+static void retained_chunks() {
+  auto pair = make_pair();
+  std::vector<ReadChunk> chunks;
+  // Keep the first receive block in use while subsequent reads must own
+  // their storage independently. TCP cannot coalesce the one-byte writes.
+  for (unsigned i = 0; i < 64; ++i) {
+    auto reading = pair.server.read(3s);
+    require(!pair.client.write(std::string(1, static_cast<char>(i))).get(), "send retained byte");
+    auto chunk = reading.get();
+    require(chunk && chunk->size() == 1, "read retained byte");
+    chunks.push_back(std::move(*chunk));
+  }
+  const std::string body(128 * 1024 + 7, 'z');
+  auto receiving = receive(pair.server, body.size());
+  require(!pair.client.write(body).get() && receiving.get() == body, "read after retained bytes");
+  pair.client.close();
+  auto ended = pair.server.read(3s).get();
+  require(ended && ended->eof, "EOF while holding chunks");
+  pair.server.close();
+  for (unsigned i = 0; i < chunks.size(); ++i)
+    require(chunks[i].view().front() == static_cast<char>(i), "chunk survives reuse and close");
+}
+
 static void timeouts_and_close() {
   auto pair = make_pair();
   auto slow = pair.client.read(50ms);
@@ -317,6 +340,7 @@ int main() try {
   tls_exchange();
 #endif
   exchange();
+  retained_chunks();
   ipv6_echo();
   many_clients();
   close_during_accept();
