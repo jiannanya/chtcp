@@ -158,7 +158,10 @@ void complete_read(Socket *socket, int status) {
         count = -WSAENOBUFS;
     }
     socket->receive(socket, count, &buffer);
-    if (count < static_cast<int>(read_block_size)) break;
+    // A large transfer can arrive in partial blocks. If the consumer
+    // immediately rearmed, drain the next one without another IOCP trip.
+    // Short messages and would-block still return to the readiness wait.
+    if (count < static_cast<int>(read_block_size / 2)) break;
   }
   socket->reading = false;
   if (socket->receive && !socket->closing) {
@@ -329,6 +332,11 @@ void read_stop(Stream *socket) { socket->receive = nullptr; }
 
 int try_write(Stream *socket, const Buffer *buffers, unsigned count) {
   if (count > 16) return -WSAEINVAL;
+  if (count == 1) {
+    const auto size = std::min<std::size_t>(buffers[0].len, INT_MAX);
+    const int sent = send(socket->fd, buffers[0].base, static_cast<int>(size), 0);
+    return sent == SOCKET_ERROR ? socket_error() : sent;
+  }
   WSABUF slices[16];
   const auto n = gather(slices, buffers, count);
   DWORD bytes{};

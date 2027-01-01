@@ -239,7 +239,9 @@ template <class Policy> struct Transport {
     [[no_unique_address]] typename Policy::Activity activity{};
     bool cleanup_scheduled_{false};
 #ifdef CHTCP_HAS_TLS
-    bool tls_server_{false};
+    bool tls_server_ : 1 {false};
+    bool trim_first_read_ : 1 {false};
+    bool trim_first_idle_ : 1 {false};
 #endif
     [[no_unique_address]] typename Policy::Index index{};
     std::shared_ptr<PendingConnect> pending_connect_;
@@ -253,6 +255,7 @@ template <class Policy> struct Transport {
 #ifdef CHTCP_HAS_TLS
     static constexpr std::size_t tls_scratch_size = tls_record_size;
     SSL *ssl_{nullptr};
+    int read_tls_record(ReadChunk &chunk, bool short_lived);
     Task<Result<ReadChunk>> read_next(std::chrono::milliseconds timeout, bool short_lived,
                                       const std::function<bool()> *cancelled, ReadChunk chunk,
                                       int ssl_error);

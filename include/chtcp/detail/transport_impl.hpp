@@ -516,6 +516,10 @@ template <class P> void Transport<P>::Connection::schedule_idle_cleanup() {
   if (!this->needs_cleanup(secure()) || !open() || pending_write_) return;
 #ifdef CHTCP_HAS_TLS
   if (ssl_ && (SSL_has_pending(ssl_) || BIO_ctrl_pending(SSL_get_rbio(ssl_)))) return;
+  if (trim_first_idle_) {
+    trim_first_idle_ = false;
+    SSL_free_buffers(ssl_);
+  }
 #endif
   // Reuse the inactive write timer between exchanges. Leave the read
   // timeout untouched. Hot connections reuse their buffers without churn.
@@ -651,7 +655,8 @@ inline void release_idle_tls(SSL *ssl) {
 
 // Finish using the record buffer before any coroutine can suspend. A read
 // may need to flush TLS output even when it has already produced plaintext.
-inline int read_tls_record(SSL *ssl, ReadChunk &chunk, bool short_lived) {
+template <class P>
+int Transport<P>::Connection::read_tls_record(ReadChunk &chunk, bool short_lived) {
   // read_tls_input has returned the encrypted block. Reuse an available
   // slot for plaintext, falling back to an exact copy under contention.
   static_assert(tls_record_size <= read_block_size);
@@ -659,8 +664,14 @@ inline int read_tls_record(SSL *ssl, ReadChunk &chunk, bool short_lived) {
   std::array<char, tls_record_size> scratch;
   auto *output = block ? block.get() : scratch.data();
   std::size_t count = 0;
-  const int status = SSL_read_ex(ssl, output, scratch.size(), &count);
-  if (status != 1) return SSL_get_error(ssl, status);
+  const int status = SSL_read_ex(ssl_, output, scratch.size(), &count);
+  const int error = status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
+  if (trim_first_read_ && (status == 1 || error == SSL_ERROR_WANT_READ)) {
+    trim_first_read_ = false;
+    // The plaintext is in our own buffer. OpenSSL keeps any pending records.
+    SSL_free_buffers(ssl_);
+  }
+  if (status != 1) return error;
   chunk = block ? ReadChunk{std::move(block), count} : ReadChunk::copy_of({output, count});
   return SSL_ERROR_NONE;
 }
@@ -690,7 +701,7 @@ template <class Attempt>
 Attempt Transport<P>::read_record(Connection &socket, std::chrono::milliseconds timeout,
                                   bool short_lived, const std::function<bool()> *cancelled) {
   ReadChunk chunk;
-  const int ssl_error = read_tls_record(socket.ssl_, chunk, short_lived);
+  const int ssl_error = socket.read_tls_record(chunk, short_lived);
   const bool flush = BIO_ctrl_pending(SSL_get_wbio(socket.ssl_)) != 0;
   if constexpr (std::is_same_v<Attempt, typename Connection::RecordInput>) {
     if (ssl_error == SSL_ERROR_WANT_READ && !flush) {
@@ -723,7 +734,7 @@ auto Transport<P>::Connection::read_next(std::chrono::milliseconds timeout, bool
     const auto stopped = [&] { return cancelled && *cancelled && (*cancelled)(); };
     if (ssl_error == unread_record) {
       if (stopped()) co_return ErrorInfo{Error::cancelled, "Request cancelled"};
-      ssl_error = read_tls_record(ssl_, chunk, short_lived);
+      ssl_error = read_tls_record(chunk, short_lived);
     }
     ErrorInfo error;
     for (;;) {
@@ -751,7 +762,7 @@ auto Transport<P>::Connection::read_next(std::chrono::milliseconds timeout, bool
           break;
         }
       }
-      ssl_error = read_tls_record(ssl_, chunk, short_lived);
+      ssl_error = read_tls_record(chunk, short_lived);
     }
     // Check cancellation around a whole read, with timeouts taking
     // precedence over cancellation.
@@ -1042,23 +1053,27 @@ auto Transport<P>::Connection::flush_tls(std::chrono::milliseconds timeout, bool
 template <class P>
 auto Transport<P>::Connection::handshake(std::chrono::milliseconds timeout) -> Task<ErrorInfo> {
   if (!ssl_) co_return ErrorInfo{Error::tls_configuration, "TLS is not initialized"};
-  // Concurrent handshakes can otherwise hold two record buffers per socket
-  // while waiting for the peer. Restore the caller's mode before suspending
-  // so active streams can keep reusing their buffers.
-  const bool release = !sole_socket() && !(SSL_get_mode(ssl_) & SSL_MODE_RELEASE_BUFFERS);
   for (;;) {
-    if (release) SSL_set_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
     const int status = SSL_do_handshake(ssl_);
     const int ssl_error = status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
     const auto tls_code = ssl_error != SSL_ERROR_NONE && ssl_error != SSL_ERROR_WANT_READ &&
                                   ssl_error != SSL_ERROR_WANT_WRITE
                               ? ERR_get_error()
                               : 0;
-    if (release) SSL_clear_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
     if (auto flushed = co_await flush_tls(timeout)) co_return flushed;
-    if (status == 1) co_return ErrorInfo{};
+    // Trim concurrent handshakes and their first exchange at fixed points.
+    // Changing the SSL mode during negotiation can leave active record
+    // layers releasing their buffers on every subsequent read and write.
+    if (status == 1) {
+      if (!sole_socket()) {
+        SSL_free_buffers(ssl_);
+        trim_first_read_ = trim_first_idle_ = true;
+      }
+      co_return ErrorInfo{};
+    }
     if (ssl_error == SSL_ERROR_WANT_WRITE) continue;
     if (ssl_error == SSL_ERROR_WANT_READ) {
+      if (!sole_socket()) SSL_free_buffers(ssl_);
       auto encrypted = co_await read_tls_input(timeout, Error::tls_handshake);
       if (!encrypted) co_return encrypted.error();
       if (!*encrypted)
