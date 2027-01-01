@@ -17,3 +17,12 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Report loopback failures on the run summary
+        if: failure()
+        shell: bash
+        run: |
+          log=build/Testing/Temporary/LastTest.log
+          if test -f "$log"; then
+            awk '/^Output:/ {show=1; next} /^<end of output>/ {show=0}
+                 show && !/^-+$/ {print "::error title=chtcp.loopback::" $0}' "$log"
+          fi
