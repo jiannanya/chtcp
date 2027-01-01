@@ -517,6 +517,9 @@ template <class P> void Transport<P>::Connection::schedule_idle_cleanup() {
 #ifdef CHTCP_HAS_TLS
   if (ssl_ && (SSL_has_pending(ssl_) || BIO_ctrl_pending(SSL_get_rbio(ssl_)))) return;
   if (trim_first_idle_) {
+    // A server immediately starts the next keep-alive read. That probe
+    // can allocate fresh record storage before the idle timer expires.
+    trim_first_read_ = tls_server_;
     trim_first_idle_ = false;
     SSL_free_buffers(ssl_);
   }
@@ -672,9 +675,11 @@ int Transport<P>::Connection::read_tls_record(ReadChunk &chunk, bool short_lived
   const int status = SSL_read_ex(ssl_, output, scratch.size(), &count);
   const int error = status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
   if (trim_first_read_ && (status == 1 || error == SSL_ERROR_WANT_READ)) {
-    trim_first_read_ = false;
-    // The plaintext is in our own buffer. OpenSSL keeps any pending records.
-    SSL_free_buffers(ssl_);
+    // A handshake or a session ticket can leave us waiting for the first
+    // application record. Keep the trim armed until that read completes.
+    // After the first idle transition only the next server probe is eligible.
+    if (status == 1 || !trim_first_idle_) trim_first_read_ = false;
+    if (!SSL_has_pending(ssl_)) SSL_free_buffers(ssl_);
   }
   if (status != 1) return error;
   chunk = block ? ReadChunk{std::move(block), count} : ReadChunk::copy_of({output, count});
