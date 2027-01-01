@@ -7,6 +7,8 @@
 // Only this backend binding depends on the event library. All names below
 // are private to the implementation and resolved at compile time.
 #include <uv.h>
+#include <cstddef>
+#include <cstdint>
 
 namespace chtcp::detail::io {
 
@@ -37,6 +39,24 @@ inline void cancel(Lookup *request) { uv_cancel(reinterpret_cast<Request *>(requ
 template <class T> inline Handle *handle(T *value) { return reinterpret_cast<Handle *>(value); }
 inline Stream *stream(Socket *value) { return reinterpret_cast<Stream *>(value); }
 #ifdef _WIN32
+// Limit the bytes that one overlapped send can pin. Save the offset into
+// the original gather list so the same request can submit the next window.
+inline unsigned write_window(Buffer *buffers, unsigned count, std::size_t &offset) {
+  constexpr std::size_t window = 256 * 1024;
+  auto left = window;
+  for (unsigned i = 0; i < count; ++i) {
+    if (buffers[i].len > left) {
+      offset += window;
+      if (!left) return i;
+      buffers[i].len = static_cast<decltype(buffers[i].len)>(left);
+      return i + 1;
+    }
+    left -= buffers[i].len;
+  }
+  offset = SIZE_MAX;
+  return count;
+}
+
 // A very recent overlapped send can still be entering the provider's
 // queue. Give cancellation another turn if no request is visible yet.
 inline bool defer_write_close(Socket *socket) {

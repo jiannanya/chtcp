@@ -443,17 +443,23 @@ template <class P> bool Transport<P>::WriteAwaiter::start(io::Write *submission)
   connection->cleanup_scheduled_ = false;
   connection->pending_write_ = this;
   connection->immediate_writes_ = 0;
-  io::Buffer buffers[3];
-
-  const unsigned count = framing.gather(buffers, data, tail, offset);
   io::timer_start(&connection->write_timer_, &Connection::write_timeout, timeout_ms(timeout), 0);
-  const int status = io::write(submission, io::stream(&connection->tcp_), buffers, count,
-                               &Connection::write_callback);
+  const int status = submit(submission);
   if (status == 0) return true;
   connection->pending_write_ = nullptr;
   io::timer_stop(&connection->write_timer_);
   result = {WriteStatus::start_failed, status};
   return false;
+}
+
+template <class P> int Transport<P>::WriteAwaiter::submit(io::Write *submission) {
+  io::Buffer buffers[3];
+  unsigned count = framing.gather(buffers, data, tail, offset);
+#if defined(_WIN32) && !defined(CHTCP_NATIVE)
+  count = io::write_window(buffers, count, offset);
+#endif
+  return io::write(submission, io::stream(&connection->tcp_), buffers, count,
+                   &Connection::write_callback);
 }
 
 template <class P>
@@ -546,6 +552,15 @@ template <class P> void Transport<P>::Connection::finish_read(Result<ReadChunk> 
 template <class P> void Transport<P>::Connection::write_callback(io::Write *request, int status) {
   auto *pending = static_cast<WriteAwaiter *>(request->data);
   auto *connection = pending->connection;
+#if defined(_WIN32) && !defined(CHTCP_NATIVE)
+  // The original timer covers the whole write, including every resubmission.
+  if (!status && !pending->result && pending->offset != SIZE_MAX) {
+    if (!connection->open())
+      pending->result = {WriteStatus::cancelled};
+    else if ((status = pending->submit(request)) == 0)
+      return;
+  }
+#endif
   connection->pending_write_ = nullptr;
   if (!connection->closing_) io::timer_stop(&connection->write_timer_);
   if (status != 0 && !pending->result) pending->result = {WriteStatus::failed, status};

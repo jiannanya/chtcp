@@ -319,6 +319,7 @@ template <class Policy> struct Transport {
     bool await_ready();
     bool await_suspend(std::coroutine_handle<> handle);
     bool start(io::Write *submission = nullptr);
+    int submit(io::Write *submission);
     ErrorInfo await_resume() const { return result ? result.error() : ErrorInfo{}; }
   };
 
